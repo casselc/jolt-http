@@ -176,6 +176,52 @@
         (when (= n (.length ^String decoded))
           [start (+ start n) decoded])))))
 
+(defn- read-memoized-headers! [state buffer window memo]
+  (when (and window (zero? (long (::header-bytes state))))
+    (let [snapshot @memo]
+      (when (vector? snapshot)
+        (let [[^String key headers fields misses] snapshot
+              pos (buf/position buffer)
+              start (long (nth window 0))
+              n (.length key)
+              ^String decoded (nth window 2)]
+          (when (and (>= pos start) (<= (+ pos n) (long (nth window 1))))
+            (if (.startsWith decoded key (int (- pos start)))
+              ;; A one-char-per-byte UTF-8 window can match an ASCII key only
+              ;; at identical wire bytes. The key includes the terminating
+              ;; CRLF. No header prefix can be a hit.
+              (do (buf/set-position! buffer (+ pos n))
+                  (assoc! state ::step :handler ::header-bytes n
+                          ::header-count fields :headers headers))
+              ;; A request-ID, trace field or cookie may change on every
+              ;; request. Stop comparing after three complete misses so those
+              ;; connections return to the ordinary parser. A short window is
+              ;; merely a fragmented request and does not spend this budget.
+              (let [misses (inc (long misses))]
+                (vreset! memo (if (>= misses 3)
+                                false
+                                [key headers fields misses]))
+                nil))))))))
+
+(defn- remember-headers! [request buffer window start]
+  (let [memo (:header-memo (::conn request))]
+    (when (and memo (nil? @memo) window (>= start (long (nth window 0))))
+      (let [end (buf/position buffer)]
+        (when (and (<= end (long (nth window 1)))
+                   (<= 2 (- end start) 1024))
+          (let [headers (:headers request)]
+            ;; Cache one small, fully validated field block per connection.
+            ;; Keep credentials and cookies out of the retained snapshot.
+            (if (or (contains? headers "authorization")
+                    (contains? headers "proxy-authorization")
+                    (contains? headers "cookie"))
+              (vreset! memo false)
+              (let [base (long (nth window 0))
+                    key (subs (nth window 2) (- start base) (- end base))]
+                (vreset! memo (if (re-matches #"[\x00-\x7f]*" key)
+                                [key headers (::header-count request) 0]
+                                false))))))))))
+
 (defn- read-head-line
   "Read one start-line or header line from a decoded ASCII-equivalent window.
   When the line is absent from that window, use read-line-strict over the full
@@ -1057,7 +1103,7 @@
                     (str/trim (first (str/split v #","))))))
     request))
 
-(defn- run-ring-handler [ring-handler state socket read-buffer opts]
+(defn- run-ring-handler [ring-handler state socket read-buffer opts window header-start]
   (let [request (persistent! (assoc! state ::step ::handled))]
     (cond
       (transfer-encoding-error request)
@@ -1082,7 +1128,9 @@
       {::step :error, ::error :expectation-failed, ::request request}
       :else
       ;; Rebuild the transient: the checks above needed a persistent view.
-      (let [request (normalize-content-length request)
+      (let [_       (when (and window (>= header-start 0))
+                      (remember-headers! request read-buffer window header-start))
+            request (normalize-content-length request)
             state   (transient request)]
         ;; The one-decode window pays off only when a connection serves more
         ;; requests. Keep the first response on the strict byte-reader path so
@@ -1377,7 +1425,7 @@
 (defn tcp-handler
   "Create a jolt-tcp (teensyp) handler from a Ring handler."
   [handler {:keys [error-logger response-buffer-size port server-name remote-addr
-                   max-header-bytes max-header-count timing-recorder]
+                   max-header-bytes max-header-count timing-recorder request-header-memo?]
             max-buf-size :read-buffer-size
             :as opts}]
   (let [pool (atom [])
@@ -1403,6 +1451,7 @@
                             :remote-addr (or remote-addr
                                              (:host remote)
                                              "127.0.0.1")}}
+           request-header-memo? (assoc :header-memo (volatile! nil))
            timing-recorder (assoc :timing-recorder timing-recorder
                                   :timing-slot (volatile! nil))))))
      ([state socket buffer]
@@ -1411,26 +1460,49 @@
       ;; The connection's response buffer is needed to write the error response.
       (let [conn (::conn state)
             step (::step state)
+            memo (:header-memo conn)
             window (when (and conn @(:seen-request? conn)
                               (or (= step :start-line)
                                   (= step :headers)
                                   (and (= step :buffer) @(::done state))))
                      (decoded-head-window buffer))]
-        (loop [state state]
-          (if-some [new-state
-                    (case (::step state)
-                      :start-line (read-start-line state socket buffer max-buf-size window)
-                      :headers    (read-header state socket buffer max-buf-size
-                                               max-header-bytes max-header-count window)
-                      :handler    (run-ring-handler handler state socket buffer opts)
-                      :body       (read-body state socket buffer)
-                      :buffer     (buffer-reads state socket buffer)
-                      :error      (write-error-response state socket conn opts)
-                      ;; :done — the connection has been answered and closed;
-                      ;; ignore anything still arriving on it.
-                      nil)]
-            (recur new-state)
-            state))))
+        (if (and memo (not (false? @memo)))
+          (loop [state state header-start -1]
+            (let [step (::step state)
+                  start (if (and window (= :headers step)
+                                 (zero? (long (::header-bytes state))))
+                          (buf/position buffer)
+                          header-start)]
+              (if-some [new-state
+                         (case step
+                           :start-line (read-start-line state socket buffer max-buf-size window)
+                           :headers    (or (when @memo
+                                             (read-memoized-headers! state buffer window memo))
+                                           (read-header state socket buffer max-buf-size
+                                                        max-header-bytes max-header-count window))
+                           :handler    (run-ring-handler handler state socket buffer opts
+                                                         window start)
+                           :body       (read-body state socket buffer)
+                           :buffer     (buffer-reads state socket buffer)
+                           :error      (write-error-response state socket conn opts)
+                           nil)]
+                (recur new-state (if (= :headers step) start -1))
+                state)))
+          ;; Keep the established path free of memo bookkeeping when the
+          ;; option is absent or a changing connection exhausted its budget.
+          (loop [state state]
+            (if-some [new-state
+                      (case (::step state)
+                        :start-line (read-start-line state socket buffer max-buf-size window)
+                        :headers    (read-header state socket buffer max-buf-size
+                                                 max-header-bytes max-header-count window)
+                        :handler    (run-ring-handler handler state socket buffer opts nil -1)
+                        :body       (read-body state socket buffer)
+                        :buffer     (buffer-reads state socket buffer)
+                        :error      (write-error-response state socket conn opts)
+                        nil)]
+              (recur new-state)
+              state)))))
      ([state exception]
       (when (and exception (not (peer-disconnect? exception)))
         (error-logger exception))

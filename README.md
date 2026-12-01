@@ -168,6 +168,7 @@ by an explicit `instance?` test internally.
 | `:pool-size`            | Handler executor workers or fiber carriers           | 32          |
 | `:port`                 | The port number to listen on                         | 80          |
 | `:read-buffer-size`     | Read buffer size; bounds one request/header line     | 8K          |
+| `:request-header-memo?` | Memo one stable validated field block per connection | false       |
 | `:request-timing`       | Opt-in sampled slow-request phase recorder           | disabled    |
 | `:max-header-bytes`     | Maximum aggregate header-section bytes incl. CRLF    | 64K         |
 | `:max-header-count`     | Maximum number of request header fields              | 100         |
@@ -180,6 +181,15 @@ by an explicit `instance?` test internally.
 | `:stream-queue-size`    | Request body chunks buffered before backpressure     | 8           |
 | `:write-buffer-size`    | The write buffer size in bytes                       | 128K        |
 | `:write-queue-size`     | The maximum number of writes that can be queued      | 64          |
+
+`:request-header-memo?` is an opt-in for clients that repeat one small ASCII
+header block while changing request targets or bodies. The match is exact and
+includes the terminating CRLF; request-line parsing, body framing, Host and
+Content-Length checks, `Expect`, and timing still run for every request. The
+memo is scoped to one connection, retains no `Authorization`,
+`Proxy-Authorization`, or `Cookie` block, and disables itself after three
+complete misses so request-ID-heavy traffic returns to the ordinary parser.
+Fragmented input does not consume the miss budget.
 
 ### Slow-request phase timing
 
