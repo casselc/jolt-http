@@ -357,10 +357,9 @@ JOLT_PWD="$PWD" jolt \
   -M:test "pipelining" "keep-alive"
 ```
 
-The suite requires Jolt 0.8.32 or newer. `deps.edn` currently pins the legacy
-jolt-tcp commit at
-`85f67fb76c4c6d392f5dd51821e458d446ebae01`, which transitively pins jolt-net
-at `5201c40a6da38bdda337e249476033a4aabf13dd`.
+The suite requires Jolt 0.8.32 or newer. `deps.edn` pins the fiber-aware
+jolt-tcp commit at `00f2d11d62b36fc4a66d1990b6109e1a24dc1e55`. The
+production dependency graph has no jolt-net dependency.
 
 Progress is also written to `/tmp/jolt-http-test-progress.log`; jolt block-buffers
 stdout when it is redirected, so on a hang that file is the only record of how
