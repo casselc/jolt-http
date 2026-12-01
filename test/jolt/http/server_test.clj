@@ -263,6 +263,36 @@
                   ;; Diagnostics must not change the public Ring request keys.
                   (check "timing does not add Ring keys"
                          nil (:jolt.http.timing/trace request))
+                  (check "valid timing span correlation" true
+                         (timing/correlate!
+                          request {:trace-id "11111111111111111111111111111111"
+                                   :span-id "2222222222222222"
+                                   :trace-flags 1}))
+                  (check "invalid timing span cannot replace correlation" nil
+                         (timing/correlate!
+                          request {:trace-id "00000000000000000000000000000000"
+                                   :span-id "2222222222222222"
+                                   :trace-flags 1}))
+                  (check "uppercase trace ID rejected" nil
+                         (timing/correlate!
+                          request {:trace-id "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                                   :span-id "2222222222222222"
+                                   :trace-flags 1}))
+                  (check "oversized trace ID rejected" nil
+                         (timing/correlate!
+                          request {:trace-id (apply str (repeat 10000 "a"))
+                                   :span-id "2222222222222222"
+                                   :trace-flags 1}))
+                  (check "zero span ID rejected" nil
+                         (timing/correlate!
+                          request {:trace-id "11111111111111111111111111111111"
+                                   :span-id "0000000000000000"
+                                   :trace-flags 1}))
+                  (check "out-of-range trace flags rejected" nil
+                         (timing/correlate!
+                          request {:trace-id "11111111111111111111111111111111"
+                                   :span-id "2222222222222222"
+                                   :trace-flags 256}))
                   {:status 200 :headers {"Content-Type" "text/plain"}
                    :body "ok"})
         srv (http/run-server handler :port 0 :reuse-address? true
@@ -282,10 +312,18 @@
           (recur (inc tries))))
       (let [event (first @events)
             phases (:phases-ns event)]
+        (check "timed event stays EDN-safe" event
+               (edn/read-string (pr-str event)))
+        (check-pred "timed event records completion wall time" pos?
+                    (:completed-at-unix-ns event))
         (check "timed request method" :get (:method event))
         (check "timed request URI" "/timed" (:uri event))
         (check "timed caller request ID" "probe-1"
                (:client-request-id event))
+        (check "timed event carries validated server span IDs"
+               {:trace-id "11111111111111111111111111111111"
+                :span-id "2222222222222222" :trace-flags 1}
+               (:trace-context event))
         (check "timed response status" 200 (:status event))
         (check "timed write callback" :written (:write-outcome event))
         (let [write (:write-diagnostics event)]
