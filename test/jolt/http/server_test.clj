@@ -859,13 +859,17 @@
                       "/lf"   {:status 200
                                :headers {"X-Evil" (str "a" (char 10) "X-Injected: yes")}
                                :body "i"}
+                      "/cr"   {:status 200
+                               :headers {"X-Evil" (str "a" (char 13) "b")}
+                               :body "i"}
                       "/nul"  {:status 200
                                :headers {"X-Evil" (str "a" (char 0) "b")}
                                :body "i"}
                       "/name" {:status 200 :headers {"X Bad" "v"} :body "i"}
                       {:status 200 :headers {} :body "x"}))}
       (fn [p]
-        (doseq [[path label] [["/crlf" "CRLF"] ["/lf" "LF"] ["/nul" "NUL"]]]
+        (doseq [[path label] [["/crlf" "CRLF"] ["/lf" "LF"]
+                              ["/cr" "CR"] ["/nul" "NUL"]]]
           (let [resp (request p (get-request path))]
             (check (str label " in header value -> 500") 500 (status-of resp))
             (check (str label " header is not injected") nil
