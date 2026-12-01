@@ -15,6 +15,7 @@ JOLT_HTTP_PORT="${JOLT_HTTP_PORT:-8084}"
 C_LIST="${C_LIST:-10 100}"
 MODES="${MODES:-plain ka}"
 N="${N:-20000}"
+WARMUP_N="${WARMUP_N:-2000}"
 HEY_TIMEOUT="${HEY_TIMEOUT:-90s}"
 SETTLE="${SETTLE:-1}"
 SETTLE_TW="${SETTLE_TW:-500}"
@@ -163,7 +164,7 @@ run_cell() {
 }
 
 for port in "${ports[@]}"; do
-  "$HEY" -n 2000 -c 10 "http://127.0.0.1:$port/plaintext" >/dev/null 2>&1 || true
+  "$HEY" -n "$WARMUP_N" -c 10 "http://127.0.0.1:$port/plaintext" >/dev/null 2>&1 || true
 done
 printf '%-18s %-5s %-8s %12s\n' SERVER MODE CONC REQ/S
 for c in $C_LIST; do

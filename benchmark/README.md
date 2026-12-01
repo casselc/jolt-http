@@ -32,6 +32,11 @@ overridden by its corresponding `*_PORT` variable. `JOLT` and `HEY` select the
 executables. `HEY_TIMEOUT=90s` caps each measured cell. The runner refuses
 occupied ports and stops only processes it started.
 
+`WARMUP_N=2000` controls the warmup requests per server. The default follows
+Plumeria's benchmark; use a larger value such as `WARMUP_N=20000` when
+comparing JVM servers after JIT warmup. Apply the same value to every server
+and repeat the matrix to check run-to-run variation.
+
 Capra is the separate `benchmark/minimal-ring-capra` Clojure CLI project,
 pinned to `dev.weavejester/capra` 0.1.4. Run it alone with
 `SERVERS=capra benchmark/run.sh`. It requires a JVM with virtual threads
