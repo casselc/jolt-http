@@ -257,40 +257,62 @@
 (defn- read-header
   [{:keys [headers] ::keys [header-bytes header-count] :as state}
    socket buffer max-buffer-size max-header-bytes max-header-count]
-  (if-some [line (buf/read-line-strict buffer "US-ASCII")]
-    ;; The strict line reader's bare-LF sentinel is a keyword, not text. Reject
-    ;; it before measuring the line so malformed framing cannot reach `count`.
-    (if (= line bare-lf)
-      {::step :error, ::error :bare-lf}
-      (let [bytes' (+ (long header-bytes) (count line) 2)
-            count' (+ (long header-count) (if (= line "") 0 1))]
+  ;; Every request has a CRLF terminator after its fields. Recognize that
+  ;; bounded two-byte span before decoding a line String and allocating an
+  ;; empty byte-array. Keep the same header-limit checks and precedence as the
+  ;; ordinary strict line reader.
+  (let [pos (buf/position buffer)
+        ^bytes arr (:arr buffer)]
+    (if (and (>= (- (buf/limit buffer) pos) 2)
+             (= body/CR (int (aget arr (int pos))))
+             (= body/LF (int (aget arr (int (inc pos))))))
+      (let [bytes' (+ (long header-bytes) 2)]
+        (buf/set-position! buffer (+ pos 2))
         (cond
           (> bytes' (long max-header-bytes))
           {::step :error, ::error :request-headers-too-large}
 
-          (> count' (long max-header-count))
+          (> (long header-count) (long max-header-count))
           {::step :error, ::error :too-many-request-headers}
 
-          (= line "")
+          :else
           (assoc! state ::step :handler
                   ::header-bytes bytes'
-                  :headers (persistent! headers))
+                  :headers (persistent! headers))))
+      (if-some [line (buf/read-line-strict buffer "US-ASCII")]
+        ;; The strict line reader's bare-LF sentinel is a keyword, not text. Reject
+        ;; it before measuring the line so malformed framing cannot reach `count`.
+        (if (= line bare-lf)
+          {::step :error, ::error :bare-lf}
+          (let [bytes' (+ (long header-bytes) (count line) 2)
+                count' (+ (long header-count) (if (= line "") 0 1))]
+            (cond
+              (> bytes' (long max-header-bytes))
+              {::step :error, ::error :request-headers-too-large}
 
-          :else
-          (parse-header
-           (assoc! state ::header-bytes bytes' ::header-count count')
-           line))))
-    (cond
-      ;; Consumed fields may leave a partial field at a nonzero position in a
-      ;; full view. The reactor can compact that prefix and read more; only an
-      ;; unconsumed field that itself fills the capacity is too large.
-      (not (< (buf/remaining buffer) (long max-buffer-size)))
-      {::step :error, ::error :request-header-field-too-large}
+              (> count' (long max-header-count))
+              {::step :error, ::error :too-many-request-headers}
 
-      (tcp/peer-eof-notified? socket)
-      {::step :error, ::error :incomplete-request}
+              (= line "")
+              (assoc! state ::step :handler
+                      ::header-bytes bytes'
+                      :headers (persistent! headers))
 
-      :else nil)))
+              :else
+              (parse-header
+               (assoc! state ::header-bytes bytes' ::header-count count')
+               line))))
+        (cond
+          ;; Consumed fields may leave a partial field at a nonzero position in a
+          ;; full view. The reactor can compact that prefix and read more; only an
+          ;; unconsumed field that itself fills the capacity is too large.
+          (not (< (buf/remaining buffer) (long max-buffer-size)))
+          {::step :error, ::error :request-header-field-too-large}
+
+          (tcp/peer-eof-notified? socket)
+          {::step :error, ::error :incomplete-request}
+
+          :else nil)))))
 
 ;; --- response writing ------------------------------------------------------
 
