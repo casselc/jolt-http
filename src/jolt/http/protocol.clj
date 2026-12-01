@@ -75,15 +75,19 @@
   [c]
   (or (= c \space) (= c \tab)))
 
-(def ^:private tchar-extra (set "!#$%&'*+-.^_`|~"))
-
 (defn- tchar?
   "A token character, per RFC 9110 5.6.2. Field names and methods are tokens."
   [c]
-  (or (and (>= (int c) 0x30) (<= (int c) 0x39))     ; 0-9
-      (and (>= (int c) 0x41) (<= (int c) 0x5A))     ; A-Z
-      (and (>= (int c) 0x61) (<= (int c) 0x7A))     ; a-z
-      (contains? tchar-extra c)))
+  (let [n (int c)]
+    (or (<= 0x30 n 0x39)                           ; 0-9
+        (<= 0x41 n 0x5A)                           ; A-Z
+        (<= 0x61 n 0x7A)                           ; a-z
+        ;; RFC 9110's punctuation set, as ASCII code points. A case dispatch
+        ;; avoids hashing each character after the three common ranges.
+        (case n
+          33 true 35 true 36 true 37 true 38 true 39 true 42 true
+          43 true 45 true 46 true 94 true 95 true 96 true 124 true
+          126 true false))))
 
 (defn- token? [^String s]
   ;; A header name is validated on every request and response. Walking a
