@@ -357,9 +357,6 @@
         (body/write-crlf buffer)
         (body/run-writer writerf socket buffer callback))))
 
-(defprotocol ^:private SocketBody
-  (write-body-to-socket [body response headers buffer socket async? callback]))
-
 (defn- write-via-sink
   "The generic path: length is unknown, so the head is flushed first and the
   body is streamed through a blocking Sink."
@@ -386,30 +383,11 @@
            ;; body may close early without producing a second terminator.
            (body/sink-close! sink)))))
 
-(extend (Class/forName "[B")
-  SocketBody
-  {:write-body-to-socket
-   (fn [^bytes b _response headers buffer socket _async? callback]
-     (let [len     (alength b)
-           writerf (body/bytes-writer b 0 len)]
-       (write-known-length-to-socket socket headers buffer
-                                     writerf len callback)))})
-
-(extend-protocol SocketBody
-  String
-  (write-body-to-socket [b response headers buffer socket async? callback]
-    (let [charset (or (body/content-charset headers) "UTF-8")
-          bs      (.getBytes ^String b ^String charset)]
-      (write-body-to-socket bs response headers buffer socket async? callback)))
-
-  nil
-  (write-body-to-socket [_b _response headers buffer socket _async? callback]
+(defn- write-byte-array-to-socket
+  [^bytes b headers buffer socket callback]
+  (let [len (alength b)]
     (write-known-length-to-socket socket headers buffer
-                                  (constantly true) 0 callback))
-
-  Object
-  (write-body-to-socket [b response headers buffer socket async? callback]
-    (write-via-sink b response headers buffer socket async? callback)))
+                                  (body/bytes-writer b 0 len) len callback)))
 
 (defn- write-file-to-socket
   "Files get the known-length fast path: the size is known up front, so the
@@ -424,14 +402,28 @@
 (defn- write-response-body
   "Dispatch a response body to the socket.
 
-  `java.io.File` is tested explicitly rather than given a `SocketBody` arm: on
-  jolt, protocol dispatch does not resolve java.io.File (both `extend-protocol`
-  and `extend` fall through to Object), so a File arm would never fire and every
-  file would take the slow chunked sink path."
+  Jolt's host-type protocol dispatch cannot recognize `java.io.File` here and
+  costs a protocol lookup for every String or byte-array reply. Direct type
+  tests preserve the same known-length writers and generic streaming fallback."
   [b response headers buffer socket async? callback]
-  (if (instance? java.io.File b)
+  (cond
+    (instance? java.io.File b)
     (write-file-to-socket b headers buffer socket callback)
-    (write-body-to-socket b response headers buffer socket async? callback)))
+
+    (nil? b)
+    (write-known-length-to-socket socket headers buffer
+                                  (constantly true) 0 callback)
+
+    (bytes? b)
+    (write-byte-array-to-socket b headers buffer socket callback)
+
+    (string? b)
+    (let [charset (or (body/content-charset headers) "UTF-8")
+          bytes (.getBytes ^String b ^String charset)]
+      (write-byte-array-to-socket bytes headers buffer socket callback))
+
+    :else
+    (write-via-sink b response headers buffer socket async? callback)))
 
 (defn- write-status-line [buffer {:keys [status]}]
   (let [status (or status 200)]
