@@ -96,6 +96,7 @@ under waiting work, not plaintext CPU throughput.
 
 ```sh
 JOLT=/path/to/jolt HEY=/path/to/hey \
+  DISPATCH_LIST="executor fiber plumeria" \
   SLEEP_LIST="50 500" C_LIST="10 100" DURATION=10s \
   benchmark/sleep.sh
 ```
@@ -109,6 +110,11 @@ server log under a temporary directory printed at startup. Use a longer
 has too few responses. At 500 ms, the rough capacity ceiling is
 `min(concurrency, runnable handler capacity) / 0.5` requests per second.
 Repeat configurations in alternating order when comparing small differences.
+`plumeria` is optional and runs the same two-byte handler through a local
+Plumeria checkout at `PLUMERIA_ROOT` (by default `../plumeria`). `POOL_SIZE`
+sets its carrier count; it sets the Jolt HTTP handler pool or carrier count for
+the other modes. Plumeria's HTTP response formatting differs, but the 500 ms
+wait dominates this workload.
 
 One local 10-second Jolt 0.8.32 run at 500 ms, after the script's warmup,
 returned every response successfully:
@@ -119,6 +125,8 @@ returned every response successfully:
 | Executor, 32 threads | 100 | 61.4 | 1502.8 ms | 2008.4 ms |
 | Fiber, 32 carriers | 10 | 19.9 | 501.6 ms | 504.5 ms |
 | Fiber, 32 carriers | 100 | 196.9 | 500.9 ms | 519.8 ms |
+| Plumeria, 32 carriers | 10 | 19.9 | 501.0 ms | 519.0 ms |
+| Plumeria, 32 carriers | 100 | 199.0 | 501.0 ms | 523.8 ms |
 
 These values show the fixed executor's admission limit for parked requests;
 they do not predict the tiny plaintext handler results.

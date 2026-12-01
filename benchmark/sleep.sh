@@ -3,6 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PLUMERIA_ROOT="${PLUMERIA_ROOT:-$ROOT/../plumeria}"
 JOLT="${JOLT:-jolt}"
 HEY="${HEY:-hey}"
 PORT="${PORT:-8087}"
@@ -35,13 +36,27 @@ fi
 echo "logs: $LOG_DIR" >&2
 printf '%-9s %7s %5s %11s %10s %10s %12s\n' DISPATCH SLEEP C REQ/S P50-MS P99-MS RESPONSES
 for dispatch in $DISPATCH_LIST; do
-  case "$dispatch" in executor|fiber) ;; *) echo "invalid dispatch: $dispatch" >&2; exit 2;; esac
+  case "$dispatch" in
+    executor|fiber) ;;
+    plumeria)
+      [[ -f "$PLUMERIA_ROOT/deps.edn" ]] || {
+        echo "PLUMERIA_ROOT is not a Plumeria checkout: $PLUMERIA_ROOT" >&2
+        exit 2
+      } ;;
+    *) echo "invalid dispatch: $dispatch" >&2; exit 2;;
+  esac
   for sleep_ms in $SLEEP_LIST; do
     [[ "$sleep_ms" =~ ^[0-9]+$ ]] || { echo "invalid SLEEP_LIST value: $sleep_ms" >&2; exit 2; }
     log="$LOG_DIR/server-$dispatch-$sleep_ms.log"
-    (cd "$ROOT" && exec env PORT="$PORT" SLEEP_MS="$sleep_ms" \
-      POOL_SIZE="$POOL_SIZE" HANDLER_DISPATCH="$dispatch" \
-      JOLT_PWD="$ROOT" JOLT_QUIET=1 "$JOLT" -A:bench -m sleep-server) >"$log" 2>&1 &
+    if [[ "$dispatch" == plumeria ]]; then
+      (cd "$PLUMERIA_ROOT" && exec env PORT="$PORT" SLEEP_MS="$sleep_ms" \
+        POOL_SIZE="$POOL_SIZE" JOLT_PWD="$PLUMERIA_ROOT" JOLT_QUIET=1 \
+        "$JOLT" "$ROOT/benchmark/sleep_plumeria.clj") >"$log" 2>&1 &
+    else
+      (cd "$ROOT" && exec env PORT="$PORT" SLEEP_MS="$sleep_ms" \
+        POOL_SIZE="$POOL_SIZE" HANDLER_DISPATCH="$dispatch" \
+        JOLT_PWD="$ROOT" JOLT_QUIET=1 "$JOLT" -A:bench -m sleep-server) >"$log" 2>&1 &
+    fi
     server_pid=$!
     ready=0
     for _ in $(seq 1 60); do
