@@ -823,16 +823,17 @@
         request   (assoc (->ring-request state) :body
                          (request-body-for-handler body opts))
         headers   (:headers request)]
-    ;; The handler runs on its own pool thread so the reactor's read arity can
-    ;; keep feeding the body channel while the handler consumes it.
-    (.execute ^java.util.concurrent.Executor (:executor opts)
-              ;; No read-buffer for the streaming path: `finish` runs on this
-              ;; pool thread, while the reactor may still be filling the read
-              ;; buffer for a request that arrived in a later segment. The
-              ;; close decision is left to buffer-reads, which runs on the
-              ;; reactor and sees a settled buffer.
-              (fn [] (invoke-handler ring-handler request socket done buffer nil opts
-                                     handled)))
+    ;; The handler runs independently in the same handler dispatcher, so the
+    ;; reader can keep feeding the bounded body channel while it consumes it.
+    (let [run (fn []
+                ;; No read-buffer for the streaming path: `finish` runs on
+                ;; this task while the reader may still fill the read buffer.
+                ;; The close decision is left to buffer-reads.
+                (invoke-handler ring-handler request socket done buffer nil opts
+                                handled))]
+      (if (= :fiber (:handler-dispatch opts))
+        (tcp/dispatch-handler! socket run)
+        (.execute ^java.util.concurrent.Executor (:executor opts) run)))
     (transient {::step     :body
                 ::conn     conn
                 ::chan     ch

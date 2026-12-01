@@ -164,7 +164,8 @@ by an explicit `instance?` test internally.
 | `:error-logger`         | A function that takes an exception and logs it       | prints       |
 | `:input-stream-body?`   | Expose request bodies as `InputStream` values         | false       |
 | `:executor`             | Borrowed executor for handler calls                  | fixed pool  |
-| `:pool-size`            | Size of the default handler pool                     | 32          |
+| `:handler-dispatch`     | `:executor` or opt-in dedicated `:fiber` pool        | `:executor` |
+| `:pool-size`            | Handler executor workers or fiber carriers           | 32          |
 | `:port`                 | The port number to listen on                         | 80          |
 | `:read-buffer-size`     | Read buffer size; bounds one request/header line     | 8K          |
 | `:max-header-bytes`     | Maximum aggregate header-section bytes incl. CRLF    | 64K         |

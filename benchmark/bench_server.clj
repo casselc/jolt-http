@@ -19,7 +19,11 @@
      :body "not found"}))
 
 (defn -main [& _]
-  (let [port (Long/parseLong (or (System/getenv "PORT") "8084"))]
-    (http/run-server app :port port :reuse-address? true)
+  (let [port (Long/parseLong (or (System/getenv "PORT") "8084"))
+        pool-size (Long/parseLong (or (System/getenv "POOL_SIZE") "32"))]
+    (http/run-server app :port port :reuse-address? true
+                     :pool-size pool-size
+                     :handler-dispatch
+                     (keyword (or (System/getenv "HANDLER_DISPATCH") "executor")))
     (println "jolt-http listening on 127.0.0.1:" port)
     @(promise)))

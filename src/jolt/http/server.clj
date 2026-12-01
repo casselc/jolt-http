@@ -53,6 +53,7 @@
    ;; remaining write credit, and a full response buffer is queued at once.
    :write-buffer-size    131072
    :stream-queue-size    8
+   :handler-dispatch     :executor
    ;; Size of the default (bounded) handler pool. This caps how many handlers
    ;; can be in flight at once, which matters when handlers block streaming a
    ;; body; raise it for blocking workloads, but note that each thread is a real
@@ -73,8 +74,12 @@
   - `:error-logger` - a function that takes a single exception argument and
     logs it somehow (defaults to printing to *err*)
   - `:executor` - the ExecutorService to use for running handlers; supplied
-    executors are borrowed unless `:shutdown-executor?` is true
-  - `:pool-size` - size of the default executor (defaults to 32)
+    executors are borrowed unless `:shutdown-executor?` is true; incompatible
+    with `:handler-dispatch :fiber`
+  - `:handler-dispatch` - `:executor` (default) or opt-in `:fiber`; the latter
+    runs read handlers on a dedicated Jolt fiber pool and schedules streaming
+    body handlers on sibling fibers
+  - `:pool-size` - size of the handler executor or fiber carrier pool (default 32)
   - `:port` - the port number to listen on (defaults to 80)
   - `:read-buffer-size` - the size of the buffer to use when reading from the
     socket, which bounds one request line or header field (defaults to 8K)
@@ -99,23 +104,24 @@
   - `:write-buffer-size` - the write buffer size in bytes (default 128K)
   - `:write-queue-size` - the max number of writes in the queue (default 64)"
   [handler & {:as supplied-options}]
-  (let [owns-executor? (nil? (:executor supplied-options))
-        options  (merge default-options supplied-options)
-        ;; Keep a configurable bounded handler pool. Current Jolt can run a
-        ;; virtual-thread-per-task executor, but this adapter's existing
-        ;; admission bound keeps streaming handler work under explicit control.
+  (let [options  (merge default-options supplied-options)
+        fiber?   (= :fiber (:handler-dispatch options))
+        owns-executor? (and (not fiber?) (nil? (:executor supplied-options)))
+        ;; The default mode keeps a configurable bounded handler executor.
+        ;; Fiber mode lets jolt-tcp own the dedicated handler carrier pool.
         ;;
         ;; Bounding the handler pool does not reintroduce the deadlock that the
         ;; alternate pool was avoiding: jolt-tcp runs write-completion callbacks on
         ;; a separate executor, so a handler blocked on its own write is always
         ;; released, however small this pool is. Excess requests queue instead.
-        executor (or (:executor options)
-                     (java.util.concurrent.Executors/newFixedThreadPool
-                      (:pool-size options)))
+        executor (when-not fiber?
+                   (or (:executor options)
+                       (java.util.concurrent.Executors/newFixedThreadPool
+                        (:pool-size options))))
         ;; TCP cannot infer that an executor passed by this adapter is owned by
-        ;; the adapter. Transfer ownership explicitly for the pool we create,
-        ;; while preserving TCP's borrowed-by-default rule for a user pool.
-        options  (cond-> (assoc options :executor executor)
+        ;; the adapter. Transfer ownership explicitly for the pool we create.
+        options  (cond-> options
+                   (not fiber?) (assoc :executor executor)
                    owns-executor? (assoc :shutdown-executor? true))
         handler  (if (:async? options)
                    (async-handler handler)

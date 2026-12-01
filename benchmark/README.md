@@ -37,6 +37,12 @@ Plumeria's benchmark; use a larger value such as `WARMUP_N=20000` when
 comparing JVM servers after JIT warmup. Apply the same value to every server
 and repeat the matrix to check run-to-run variation.
 
+For jolt-http only, `HANDLER_DISPATCH=fiber` selects the opt-in dedicated
+handler fiber pool; `POOL_SIZE=32` sets its carrier count (or the default
+handler executor size). Keep the mode and pool size fixed across comparisons.
+On this host the fiber mode helped the 10-connection cell but reduced
+throughput at 100 connections, so it is not the benchmark default.
+
 Capra is the separate `benchmark/minimal-ring-capra` Clojure CLI project,
 pinned to `dev.weavejester/capra` 0.1.4. Run it alone with
 `SERVERS=capra benchmark/run.sh`. It requires a JVM with virtual threads
