@@ -129,15 +129,16 @@ an event's `:client-request-id` field.
 
 `sleep.sh` runs a separate Ring handler that sleeps inside each request, then
 returns a two-byte HTTP response. It compares the default fixed handler
-executor with opt-in fiber dispatch at the same concurrency and delay. Jolt's
+executor, opt-in fiber dispatch, Plumeria, Capra/JVM, Jetty/JVM, and
+Undertow/JVM at the same concurrency and delay. Jolt's
 `Thread/sleep` parks a fiber without holding its carrier; on the fixed executor
 it occupies one handler thread. This workload tests admission and scheduling
 under waiting work, not plaintext CPU throughput.
 
 ```sh
 JOLT=/path/to/jolt HEY=/path/to/hey \
-  DISPATCH_LIST="executor fiber plumeria" \
-  SLEEP_LIST="50 500" C_LIST="10 100" DURATION=10s \
+  DISPATCH_LIST="executor fiber plumeria capra jetty undertow" \
+  SLEEP_LIST=500 C_LIST="10 100" DURATION=15s \
   benchmark/sleep.sh
 ```
 
@@ -150,23 +151,27 @@ server log under a temporary directory printed at startup. Use a longer
 has too few responses. At 500 ms, the rough capacity ceiling is
 `min(concurrency, runnable handler capacity) / 0.5` requests per second.
 Repeat configurations in alternating order when comparing small differences.
-`plumeria` is optional and runs the same two-byte handler through a local
-Plumeria checkout at `PLUMERIA_ROOT` (by default `../plumeria`). `POOL_SIZE`
-sets its carrier count; it sets the Jolt HTTP handler pool or carrier count for
-the other modes. Plumeria's HTTP response formatting differs, but the 500 ms
-wait dominates this workload.
+`plumeria`, `jetty`, and `undertow` use the local Plumeria checkout at
+`PLUMERIA_ROOT` (by default `../plumeria`); JVM targets also need `clojure`.
+`capra` uses this repository's JVM benchmark project. `POOL_SIZE` sets the
+jolt-http handler pool or carrier count and Plumeria's carrier count; the JVM
+adapters use their own defaults. Every target runs the same status, content
+type, two-byte body, and `Thread/sleep` delay. Their HTTP framing may differ.
 
-One local 10-second Jolt 0.8.32 run at 500 ms, after the script's warmup,
-returned every response successfully:
+One local Jolt 0.8.32 / Java 21 run at 500 ms, with 32 jolt-http handlers or
+carriers, 15-second measurements, and every response successful:
 
-| Dispatch | Concurrency | Requests/s | p50 | p99 |
+| Target | 10 clients, requests/s | 100 clients, requests/s | 100 clients, p50 | 100 clients, p99 |
 | --- | ---: | ---: | ---: | ---: |
-| Executor, 32 threads | 10 | 19.9 | 501.5 ms | 508.3 ms |
-| Executor, 32 threads | 100 | 61.4 | 1502.8 ms | 2008.4 ms |
-| Fiber, 32 carriers | 10 | 19.9 | 501.6 ms | 504.5 ms |
-| Fiber, 32 carriers | 100 | 196.9 | 500.9 ms | 519.8 ms |
-| Plumeria, 32 carriers | 10 | 19.9 | 501.0 ms | 519.0 ms |
-| Plumeria, 32 carriers | 100 | 199.0 | 501.0 ms | 523.8 ms |
+| jolt-http executor | 19.9 | 62.2 | 1502 ms | 2003 ms |
+| jolt-http fibers | 19.9 | 198.6 | 502 ms | 523 ms |
+| Plumeria | 19.9 | 199.2 | 501 ms | 508 ms |
+| Capra/JVM | 19.9 | 199.3 | 501 ms | 511 ms |
+| Jetty/JVM | 19.9 | 90.9 | 1009 ms | 2002 ms |
+| Undertow/JVM | 19.9 | 62.1 | 1503 ms | 2006 ms |
 
-These values show the fixed executor's admission limit for parked requests;
-they do not predict the tiny plaintext handler results.
+A reversed-order 10-second run reproduced the 100-client split: 198–199
+requests/s for jolt-http fibers, Plumeria and Capra; about 90 for Jetty; and
+about 61 for jolt-http's fixed executor and Undertow. At 10 clients all six
+targets were near the 20 requests/s delay ceiling. These results measure
+admission under parked work; they do not predict tiny plaintext throughput.
