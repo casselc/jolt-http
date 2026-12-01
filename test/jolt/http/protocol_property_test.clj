@@ -866,6 +866,25 @@
     :head {:head? true :status 200 :body ""}
     {:head? false :status 200 :body path}))
 
+(deftest connection-close-recognizes-tokens-with-optional-whitespace
+  (doseq [[value close?] [["keep-alive, close" true]
+                        ["keep-alive,\tClOsE\t, other" true]
+                        ["xclose, close-enough" false]]
+          response-header? [false true]]
+    (let [headers (if response-header? {"Connection" value} {})
+          request (str "GET /first HTTP/1.1\r\nHost: h\r\n"
+                       (when-not response-header? (str "Connection: " value "\r\n"))
+                       "\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n")]
+      (run-conn
+       (fn [req] {:status 200 :headers headers :body (:uri req)})
+       (fn [conn]
+         (fs/feed-all! conn (m/ascii request))
+         (let [{:keys [responses error trailing]} (responses-of conn)]
+           (is (nil? error))
+           (is (empty? trailing))
+           (is (= (if close? ["/first"] ["/first" "/next"]) (mapv m/body-str responses)))
+           (is (= close? (fs/closed? conn)))))))))
+
 (deftest connection-stateful-model
   (with (assoc opts :test-cases 120 :name "protocol/stateful"
                :stateful-step-count 30
