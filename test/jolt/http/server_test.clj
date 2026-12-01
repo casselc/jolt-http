@@ -674,6 +674,17 @@
           (Thread/sleep 120)
           (net/client-send-all fd (utf8 "st: localhost\r\nConnection: close\r\n\r\n"))
           (check "split request parsed" 200 (status-of (recv-until-eof fd)))
+          (finally (net/close! fd))))
+      (let [fd (net/connect-loopback p)]
+        (try
+          ;; The header terminator can arrive as two separate TCP reads. The
+          ;; two-byte fast path must leave a lone CR pending until LF arrives.
+          (net/client-send-all fd (utf8 (str "GET / HTTP/1.1\r\nHost: localhost\r\n"
+                                         "Connection: close\r\n\r")))
+          (Thread/sleep 120)
+          (net/client-send-all fd (utf8 "\n"))
+          (check "split header terminator parsed" 200
+                 (status-of (recv-until-eof fd)))
           (finally (net/close! fd)))))))
 
 (defn- test-errors []
