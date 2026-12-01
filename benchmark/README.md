@@ -84,3 +84,41 @@ records individual client latencies but does not assign distinct request IDs,
 so its rows cannot be joined to server events under concurrent keep-alive
 traffic. A client sending a unique `X-Request-ID` per request can join against
 an event's `:client-request-id` field.
+
+## Parked-wait workload
+
+`sleep.sh` runs a separate Ring handler that sleeps inside each request, then
+returns a two-byte HTTP response. It compares the default fixed handler
+executor with opt-in fiber dispatch at the same concurrency and delay. Jolt's
+`Thread/sleep` parks a fiber without holding its carrier; on the fixed executor
+it occupies one handler thread. This workload tests admission and scheduling
+under waiting work, not plaintext CPU throughput.
+
+```sh
+JOLT=/path/to/jolt HEY=/path/to/hey \
+  SLEEP_LIST="50 500" C_LIST="10 100" DURATION=10s \
+  benchmark/sleep.sh
+```
+
+The defaults use a 500 ms sleep, concurrency 10 and 100, both dispatch modes,
+and a 10-second measurement per cell. Each server configuration starts in a
+fresh process, gets two warmup requests per client worker, and uses HTTP/1.1
+keep-alive for the timed interval. The script writes the full `hey` output and
+server log under a temporary directory printed at startup. Use a longer
+`DURATION` for stable p99 estimates; `hey` omits its p99 row when a short run
+has too few responses. At 500 ms, the rough capacity ceiling is
+`min(concurrency, runnable handler capacity) / 0.5` requests per second.
+Repeat configurations in alternating order when comparing small differences.
+
+One local 10-second Jolt 0.8.32 run at 500 ms, after the script's warmup,
+returned every response successfully:
+
+| Dispatch | Concurrency | Requests/s | p50 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Executor, 32 threads | 10 | 19.9 | 501.5 ms | 508.3 ms |
+| Executor, 32 threads | 100 | 61.4 | 1502.8 ms | 2008.4 ms |
+| Fiber, 32 carriers | 10 | 19.9 | 501.6 ms | 504.5 ms |
+| Fiber, 32 carriers | 100 | 196.9 | 500.9 ms | 519.8 ms |
+
+These values show the fixed executor's admission limit for parked requests;
+they do not predict the tiny plaintext handler results.
