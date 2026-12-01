@@ -28,6 +28,7 @@
             [hegel.generator :as g]
             [hegel.stateful :as hs]
             [jolt.http.body :as body]
+            [jolt.http.date :as date]
             [jolt.http.fake-socket :as fs]
             [jolt.http.http-model :as m]
             [jolt.http.protocol :as protocol]
@@ -942,6 +943,33 @@
            (is (empty? trailing))
            (is (= (if close? ["/first"] ["/first" "/next"]) (mapv m/body-str responses)))
            (is (= close? (fs/closed? conn)))))))))
+
+(deftest pre-encoded-lines-preserve-status-and-date
+  (let [now (atom "Tue, 01 Dec 2026 12:10:05 GMT")
+        later "Tue, 01 Dec 2026 12:10:06 GMT"]
+    (with-redefs [date/now #(deref now)]
+      (run-conn
+       (fn [request]
+         (case (:uri request)
+           "/known" {:status 201 :body "created"}
+           "/other" {:status 299 :body "other"}
+           "/date"  {:status 200 :headers {"Date" "Wed, 02 Dec 2026 12:00:00 GMT"}}))
+       (fn [conn]
+         (let [request #(m/ascii (str "GET " % " HTTP/1.1\r\nHost: h\r\n\r\n"))]
+           (fs/feed-all! conn (request "/known"))
+           (fs/feed-all! conn (request "/known"))
+           (reset! now later)
+           (fs/feed-all! conn (request "/other"))
+           (fs/feed-all! conn (request "/date"))
+           (let [{:keys [responses error trailing]} (responses-of conn)]
+             (is (nil? error))
+             (is (empty? trailing))
+             (is (= [[201 "Created"] [201 "Created"] [299 "Unknown"] [200 "OK"]]
+                    (mapv (juxt :status :reason) responses)))
+             (is (= ["Tue, 01 Dec 2026 12:10:05 GMT"
+                     "Tue, 01 Dec 2026 12:10:05 GMT" later
+                     "Wed, 02 Dec 2026 12:00:00 GMT"]
+                    (mapv #(m/header % "date") responses))))))))))
 
 (deftest connection-stateful-model
   (with (assoc opts :test-cases 120 :name "protocol/stateful"
