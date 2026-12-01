@@ -866,6 +866,64 @@
     :head {:head? true :status 200 :body ""}
     {:head? false :status 200 :body path}))
 
+(deftest response-buffer-reuse-respects-async-ownership
+  (with (assoc opts :test-cases 40 :name "protocol/pooled-response-ownership"
+               :coverage {:scope :exploration
+                          :requirements {"active-writer" {:min-count 1}
+                                         "late-responder" {:min-count 1}}})
+        [active? (g/boolean)
+         payload (g/bytes {:min-size 1 :max-size 96})]
+    (let [deferred (promise)
+          entered (promise)
+          continue (promise)
+          handler (protocol/tcp-handler
+                   (fn [req respond _raise]
+                     (if (= "/first" (:uri req))
+                       (deliver deferred respond)
+                       (respond {:status 200 :body payload} false)))
+                   fs/default-opts)
+          first-conn (fs/connect handler fs/default-opts)
+          buffer-of #(-> @(:state %) ::protocol/conn :response-lease :buffer)
+          first-buffer (buffer-of first-conn)
+          request #(m/ascii (str "GET " % " HTTP/1.1\r\nHost: h\r\n\r\n"))]
+      (h/event! (if active? "active-writer" "late-responder"))
+      (try
+        (fs/feed-all! first-conn (request "/first"))
+        (let [respond @deferred
+              writer (when active?
+                       (future
+                         (respond
+                          {:status 200
+                           :body (reify body/StreamableBody
+                                   (write-body-to-sink [_ _ sink]
+                                     (deliver entered true)
+                                     (deref continue 2000 nil)
+                                     (body/sink-write! sink payload 0 (alength ^bytes payload))))}
+                          true)))]
+          (try
+            (when active? (is (true? (deref entered 2000 false))))
+            (fs/close-conn! first-conn)
+            (let [next-conn (fs/connect handler fs/default-opts)
+                  first-wire (fs/written first-conn)]
+              (try
+                (is (= (not active?) (identical? first-buffer (buffer-of next-conn))))
+                (when-not active?
+                  (is (= :teensyp.server/socket-closed
+                         (try (respond {:status 200 :body "stale response"} true)
+                              (catch :default ex (:err (ex-data ex))))))
+                  (is (= first-wire (fs/written first-conn))))
+                (fs/feed-all! next-conn (request "/next"))
+                (let [{:keys [responses error trailing]} (responses-of next-conn)]
+                  (is (nil? error))
+                  (is (empty? trailing))
+                  (is (= [200] (mapv :status responses)))
+                  (is (= (m/->octets payload) (:body (first responses)))))
+                (finally (fs/close-conn! next-conn))))
+            (finally
+              (deliver continue true)
+              (when writer (is (not= ::timeout (deref writer 2000 ::timeout)))))))
+        (finally (fs/close-conn! first-conn))))))
+
 (deftest connection-close-recognizes-tokens-with-optional-whitespace
   (doseq [[value close?] [["keep-alive, close" true]
                         ["keep-alive,\tClOsE\t, other" true]
