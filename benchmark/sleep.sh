@@ -28,19 +28,29 @@ trap cleanup EXIT INT TERM
 for tool in "$JOLT" "$HEY" curl ss rg; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
 done
+if [[ " $DISPATCH_LIST " == *" capra "* || " $DISPATCH_LIST " == *" jetty "* ||
+      " $DISPATCH_LIST " == *" undertow "* ]]; then
+  command -v clojure >/dev/null || { echo "missing tool: clojure" >&2; exit 2; }
+fi
 if [[ -n "$(ss -H -lnt "( sport = :$PORT )")" ]]; then
   echo "port $PORT already has a listener" >&2
   exit 2
 fi
 
 echo "logs: $LOG_DIR" >&2
-printf '%-9s %7s %5s %11s %10s %10s %12s\n' DISPATCH SLEEP C REQ/S P50-MS P99-MS RESPONSES
+printf '%-9s %7s %5s %11s %10s %10s %12s\n' TARGET SLEEP C REQ/S P50-MS P99-MS RESPONSES
 for dispatch in $DISPATCH_LIST; do
   case "$dispatch" in
     executor|fiber) ;;
     plumeria)
       [[ -f "$PLUMERIA_ROOT/deps.edn" ]] || {
         echo "PLUMERIA_ROOT is not a Plumeria checkout: $PLUMERIA_ROOT" >&2
+        exit 2
+      } ;;
+    capra) ;;
+    jetty|undertow)
+      [[ -f "$PLUMERIA_ROOT/benchmark/minimal-ring-$dispatch/deps.edn" ]] || {
+        echo "missing Plumeria $dispatch benchmark project: $PLUMERIA_ROOT" >&2
         exit 2
       } ;;
     *) echo "invalid dispatch: $dispatch" >&2; exit 2;;
@@ -52,6 +62,14 @@ for dispatch in $DISPATCH_LIST; do
       (cd "$PLUMERIA_ROOT" && exec env PORT="$PORT" SLEEP_MS="$sleep_ms" \
         POOL_SIZE="$POOL_SIZE" JOLT_PWD="$PLUMERIA_ROOT" JOLT_QUIET=1 \
         "$JOLT" "$ROOT/benchmark/sleep_plumeria.clj") >"$log" 2>&1 &
+    elif [[ "$dispatch" == capra ]]; then
+      (cd "$ROOT/benchmark/minimal-ring-capra" && exec env PORT="$PORT" \
+        SLEEP_MS="$sleep_ms" ADAPTER="$dispatch" \
+        clojure -M "$ROOT/benchmark/sleep_jvm.clj") >"$log" 2>&1 &
+    elif [[ "$dispatch" == jetty || "$dispatch" == undertow ]]; then
+      (cd "$PLUMERIA_ROOT/benchmark/minimal-ring-$dispatch" && \
+        exec env PORT="$PORT" SLEEP_MS="$sleep_ms" ADAPTER="$dispatch" \
+        clojure -M "$ROOT/benchmark/sleep_jvm.clj") >"$log" 2>&1 &
     else
       (cd "$ROOT" && exec env PORT="$PORT" SLEEP_MS="$sleep_ms" \
         POOL_SIZE="$POOL_SIZE" HANDLER_DISPATCH="$dispatch" \
