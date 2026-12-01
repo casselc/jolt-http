@@ -507,7 +507,14 @@
        "a generated sequence of requests on one connection stays in sync"
        (fn []
          (h/run-test!
-          (assoc run-opts :test-cases 25 :name "server/stateful")
+          (assoc run-opts :test-cases 25 :name "server/stateful"
+                 :stateful-coverage
+                 {:rules {:send-request {:min-applied 1}
+                          :send-head {:min-applied 1}
+                          :send-partial {:min-applied 1}
+                          :finish-partial {:min-applied 1}
+                          :half-close {:min-applied 1}
+                          :drain-one {:min-applied 1}}})
           (fn [_]
             ;; A real connection is a sequence: requests interleaved with
             ;; partial writes and HEADs, then a half-close. The parser carries
