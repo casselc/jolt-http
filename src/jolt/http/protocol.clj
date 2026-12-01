@@ -85,8 +85,18 @@
       (and (>= (int c) 0x61) (<= (int c) 0x7A))     ; a-z
       (contains? tchar-extra c)))
 
-(defn- token? [s]
-  (and (pos? (count s)) (every? tchar? s)))
+(defn- token? [^String s]
+  ;; A header name is validated on every request and response. Walking a
+  ;; Clojure character seq allocates one seq cell per character on Jolt; an
+  ;; indexed scan keeps the exact RFC tchar predicate without that work.
+  (let [n (.length s)]
+    (and (pos? n)
+         (loop [i 0]
+           (if (< i n)
+             (if (tchar? (.charAt s i))
+               (recur (inc i))
+               false)
+             true)))))
 
 (defn- ctl-char?
   "A control character that must not appear in a field value: anything below
@@ -96,12 +106,21 @@
     (or (and (< i 0x20) (not= i 0x09))
         (= i 0x7F))))
 
+(defn- contains-ctl-char? [^String s]
+  (let [n (.length s)]
+    (loop [i 0]
+      (if (< i n)
+        (if (ctl-char? (.charAt s i))
+          true
+          (recur (inc i)))
+        false))))
+
 (defn- bare-cr?
   "A CR anywhere in an already-line-split value. `read-line` strips the CR of a
   terminating CRLF, so anything left is a bare CR — which RFC 9112 2.2 forbids
   and which proxies and origins famously disagree about (a smuggling vector)."
-  [s]
-  (str/includes? s (str (char 13))))
+  [^String s]
+  (not= -1 (.indexOf s 13)))
 
 ;; --- start line + headers --------------------------------------------------
 
@@ -223,7 +242,7 @@
                 ;; SP and HTAB. A NUL or other control character in a value is
                 ;; another point where implementations disagree: some truncate
                 ;; the value there, some strip it, some pass it through.
-                (some ctl-char? value)
+                (contains-ctl-char? value)
                 (bad-header :invalid-field-value line)
 
                 :else

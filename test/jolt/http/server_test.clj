@@ -412,6 +412,12 @@
                      :headers {"Content-Length" "5"
                                "content-length" "5"}
                      :body "HELLO"}
+         "/empty-cl" {:status 200
+                      :headers {"Content-Length" []}
+                      :body "HELLO"}
+         "/empty-te" {:status 200
+                      :headers {"Transfer-Encoding" []}
+                      :body "HELLO"}
          "/different-cl" {:status 200
                           :headers {"Content-Length" "5"
                                     "content-length" "6"}
@@ -448,6 +454,12 @@
                "5" (header-of resp "Content-Length"))
         (check "collapsed response Content-Length is emitted once"
                1 (count (re-seq #"(?i)content-length:" resp))))
+      (doseq [path ["/empty-cl" "/empty-te"]]
+        (let [resp (request p (get-request path))]
+          (check (str path " derives a length after an empty vector field")
+                 "5" (header-of resp "Content-Length"))
+          (check (str path " keeps the response body")
+                 "HELLO" (body-of resp))))
       (doseq [[path label]
               [["/different-cl" "conflicting response Content-Length"]
                ["/huge-cl" "unrepresentable response Content-Length"]
@@ -796,6 +808,17 @@
       (check "control char in field name -> 400" 400
              (status-of (request p (str "GET / HTTP/1.1\r\nHost: localhost\r\n"
                                         "X" (char 1) "Bad: v\r\nConnection: close\r\n\r\n"))))
+      (check "all RFC token punctuation remains valid" 200
+             (status-of (request p (str "GET / HTTP/1.1\r\nHost: localhost\r\n"
+                                        "X!#$%&'*+-.^_`|~: v\r\nConnection: close\r\n\r\n"))))
+      (check "HTAB inside a field value remains valid" 200
+             (status-of (request p (str "GET / HTTP/1.1\r\nHost: localhost\r\n"
+                                        "X-Value: a" (char 9) "b\r\n"
+                                        "Connection: close\r\n\r\n"))))
+      (check "DEL in a field value -> 400" 400
+             (status-of (request p (str "GET / HTTP/1.1\r\nHost: localhost\r\n"
+                                        "X-Value: a" (char 127) "b\r\n"
+                                        "Connection: close\r\n\r\n"))))
       ;; RFC 9112 3.2 — exactly one Host.
       (check "duplicate Host -> 400" 400
              (status-of (request p (str "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n"
