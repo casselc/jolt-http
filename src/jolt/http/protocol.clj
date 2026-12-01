@@ -27,7 +27,6 @@
 
 (def ^:private server-header (body/ascii-bytes "Server: jolt-http\r\n"))
 (def ^:private length-header (body/ascii-bytes "Content-Length: "))
-(def ^:private date-header   (body/ascii-bytes "Date: "))
 (def ^:private close-header  (body/ascii-bytes "Connection: close\r\n"))
 (def ^:private http-1-1      (body/ascii-bytes "HTTP/1.1 "))
 (def ^:private chunked-header
@@ -461,13 +460,21 @@
     :else
     (write-via-sink b response headers buffer socket async? callback)))
 
+(def ^:private encoded-status-lines
+  (reduce-kv (fn [lines status phrase]
+               (assoc lines status
+                      (body/ascii-bytes (str "HTTP/1.1 " status " " phrase "\r\n"))))
+             {} reason/status->reason))
+
 (defn- write-status-line [buffer {:keys [status]}]
   (let [status (or status 200)]
-    (body/put! buffer http-1-1)
-    (body/write-ascii buffer (str status))
-    (body/put-byte! buffer body/SPACE)
-    (body/write-ascii buffer (or (reason/status->reason status) "Unknown"))
-    (body/write-crlf buffer)))
+    (if-some [line (encoded-status-lines status)]
+      (body/put! buffer line)
+      (do (body/put! buffer http-1-1)
+          (body/write-ascii buffer (str status))
+          (body/put-byte! buffer body/SPACE)
+          (body/write-ascii buffer "Unknown")
+          (body/write-crlf buffer)))))
 
 (defn- write-header [buffer k v]
   (body/write-ascii buffer k)
@@ -476,10 +483,18 @@
   (body/write-ascii buffer v)
   (body/write-crlf buffer))
 
+(def ^:private encoded-date-line (atom nil))
+
 (defn- write-date-header [buffer]
-  (body/put! buffer date-header)
-  (body/write-ascii buffer (date/now))
-  (body/write-crlf buffer))
+  ;; date/now already reuses the string within a second. Keep the line
+  ;; private and publish the string and bytes together for concurrent writers.
+  (let [date (date/now)
+        [cached bytes] @encoded-date-line]
+    (if (identical? cached date)
+      (body/put! buffer bytes)
+      (let [bytes (body/ascii-bytes (str "Date: " date "\r\n"))]
+        (reset! encoded-date-line [date bytes])
+        (body/put! buffer bytes)))))
 
 (defn- write-response-head
   [buffer {:keys [headers] :as response} lc-headers close? encoded-fields]
