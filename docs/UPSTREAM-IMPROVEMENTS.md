@@ -4,7 +4,11 @@ This document records changes to Jolt and jolt-tcp that would make jolt-http
 safer, smaller, or easier to scale. It is a local planning document, not an
 upstream issue tracker.
 
-## Current baseline
+The baseline and proposed work below are a historical record from August
+2026. The current port targets upstream Jolt 0.8.32 and jolt-tcp's fiber-aware
+socket transport; see the README and deps.edn for its current contract.
+
+## Baseline at the time of the study
 
 Revalidated 2026-08-28 against:
 

@@ -19,111 +19,50 @@ jobs:
           script/test-canonical-branch.sh
 
   test:
-    name: POSIX runtime suite (${{ matrix.name }})
+    name: Jolt 0.8.32 suite (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Linux x86_64
             runner: ubuntu-24.04
+            asset: jolt-v0.8.32-x86_64-linux.tar.gz
+            sha256: 947c850f1b8ba3a6b15da8f9584f411729107f30c190738193897289d22bca21
           - name: macOS arm64
             runner: macos-14
+            asset: jolt-v0.8.32-aarch64-macos.tar.gz
+            sha256: 97cc4227b6fe2b61a6f6fb0bb3e39d75baf0d2473f411ead00d87d9244cd09e5
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install source-build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential git liblz4-dev zlib1g-dev \
-            libncurses-dev uuid-dev libssl-dev
-
-      - name: Install source-build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install lz4 openssl@3
-
-      - name: Cache Chez Scheme (Linux)
-        if: runner.os == 'Linux'
-        id: cache-chez-linux
-        uses: actions/cache@v4
-        with:
-          path: ~/chez
-          key: chez-${{ runner.os }}-${{ runner.arch }}-v10.4.1-x11off-v1
-
-      - name: Build official Chez Scheme v10.4.1 from source (Linux)
-        if: runner.os == 'Linux' && steps.cache-chez-linux.outputs.cache-hit != 'true'
+      - name: Install checksum-pinned upstream Jolt
         shell: bash
+        env:
+          JOLT_ASSET: ${{ matrix.asset }}
+          JOLT_SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch v10.4.1 \
-            https://github.com/cisco/ChezScheme.git "$RUNNER_TEMP/chez-src"
-          cd "$RUNNER_TEMP/chez-src"
-          ./configure --installprefix="$HOME/chez" --threads --disable-x11
-          make -j"$(nproc)"
-          make install
+          archive="$RUNNER_TEMP/$JOLT_ASSET"
+          curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL \
+            "https://github.com/jolt-lang/jolt/releases/download/v0.8.32/$JOLT_ASSET" \
+            -o "$archive"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          else
+            actual="$(sha256sum "$archive" | awk '{print $1}')"
+          fi
+          test "$actual" = "$JOLT_SHA256"
+          mkdir -p "$RUNNER_TEMP/jolt"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/jolt" --strip-components=1
+          echo "$RUNNER_TEMP/jolt" >> "$GITHUB_PATH"
 
-      - name: Cache Chez Scheme (macOS)
-        if: runner.os == 'macOS'
-        id: cache-chez-macos
-        uses: actions/cache@v4
-        with:
-          path: ~/chez
-          key: chez-${{ runner.os }}-${{ runner.arch }}-v10.4.1-x11off-v1
+      - name: Verify Jolt version
+        run: test "$(jolt --version)" = "jolt v0.8.32"
 
-      - name: Build official Chez Scheme v10.4.1 from source (macOS)
-        if: runner.os == 'macOS' && steps.cache-chez-macos.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch v10.4.1 \
-            https://github.com/cisco/ChezScheme.git "$RUNNER_TEMP/chez-src"
-          cd "$RUNNER_TEMP/chez-src"
-          ./configure --installprefix="$HOME/chez" --threads --disable-x11
-          make -j"$(sysctl -n hw.ncpu)"
-          make install
+      - name: Install pinned libhegel
+        run: JOLT_PWD="$GITHUB_WORKSPACE" jolt -A:test -m hegel.install
 
-      - name: Provide and assert official Chez v10.4.1
-        shell: bash
-        run: |
-          set -euo pipefail
-          bindir="$HOME/chez/bin"
-          test -x "$bindir/scheme"
-          printf '#!/bin/sh\nexec %s "$@"\n' "$bindir/scheme" > "$bindir/chez"
-          chmod +x "$bindir/chez"
-          echo "$bindir" >> "$GITHUB_PATH"
-          "$bindir/chez" --version | tee /tmp/chez-version
-          grep -Fq '10.4.1' /tmp/chez-version
-
-      - name: Checkout pinned aspect-capable Jolt
-        uses: actions/checkout@v4
-        with:
-          repository: casselc/jolt
-          ref: 73b801e73e6441a2912fbc9ce22c529bd226c6f1
-          # The canonical version lock resolves the recorded aspect root and
-          # upstream base through ancestry; a shallow checkout cannot do that.
-          fetch-depth: 0
-          submodules: recursive
-          path: jolt
-
-      - name: Assert pinned aspect-capable Jolt
-        shell: bash
-        run: |
-          set -euo pipefail
-          "$GITHUB_WORKSPACE/jolt/bin/jolt" --version \
-            | tee "$RUNNER_TEMP/jolt-version"
-          grep -Fxq 'jolt v0.8.1-34-g73b801e7' \
-            "$RUNNER_TEMP/jolt-version"
-
-      - name: Install libhegel
-        shell: bash
-        run: |
-          JOLT_PWD="$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/jolt/bin/jolt" \
-            -A:test -m hegel.install
-
-      - name: Run tests
-        shell: bash
-        run: |
-          JOLT_PWD="$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/jolt/bin/jolt" -M:test
-
-# Windows is intentionally absent until jolt.net has a Windows readiness poller.
+      - name: Run acceptance and property suites
+        run: JOLT_PWD="$GITHUB_WORKSPACE" jolt -M:test

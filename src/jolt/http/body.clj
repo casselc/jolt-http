@@ -1,14 +1,12 @@
 (ns ^:no-doc jolt.http.body
   "Response body writing, and the buffer/stream plumbing it needs.
 
-  This namespace absorbs the two things Capra gets from the JVM that jolt has no
-  equivalent for:
+  This namespace keeps two compatibility seams from the original Capra port:
 
   - `ring.core.protocols/StreamableResponseBody` becomes the [[StreamableBody]]
     protocol defined here (there is no Ring on jolt).
-  - `java.io.OutputStream` becomes the [[Sink]] protocol. jolt's `proxy` is just
-    `reify` and cannot subclass OutputStream, so a byte-oriented protocol takes
-    its place.
+  - [[Sink]] provides outcome-bearing socket writes to streaming bodies. It
+    remains useful even though current jolt can proxy `java.io.OutputStream`.
 
   Two ways of writing a body coexist, exactly as in Capra:
 
@@ -177,8 +175,8 @@
     (fn [write-buf] (copy-buffer read-buf write-buf))))
 
 (defn file-writer
-  "A writer that pulls successive chunks out of a FileInputStream. jolt has no
-  FileChannel, so the read goes via a temporary array sized to the free space."
+  "A writer that pulls successive chunks out of a FileInputStream into the
+  existing teensyp.buffer abstraction."
   [in]
   (fn [write-buf]
     (let [rem (buf/remaining write-buf)]
@@ -386,9 +384,8 @@
 ;; --- request bodies --------------------------------------------------------
 
 (defprotocol RequestBody
-  "The request `:body`. Ring specifies an InputStream, which jolt cannot provide
-  (`proxy` is `reify`, so InputStream cannot be subclassed and the io coercions
-  reject a reified stream), so handlers get this protocol instead."
+  "The request `:body` compatibility API. Use `as-input-stream` when middleware
+  needs Ring's InputStream interface on current Jolt."
   (body-recv [body]
     "Block for the next chunk of the request body as a byte-array; nil at the
     end of the body.")
@@ -417,13 +414,62 @@
   (body-string [this charset]
     (String. (body-bytes this) ^String (or charset "UTF-8"))))
 
+(defn as-input-stream
+  "Present a RequestBody as a java.io.InputStream. One consumer must own the
+  returned stream. Closing it closes the backing channel when the body is
+  channel-backed, so a producer cannot remain parked on a full channel after
+  a handler stops reading. The adapter still parses the rest of the request
+  framing before it can reuse the connection."
+  [body]
+  (let [state (volatile! {:chunk nil :offset 0 :closed? false})
+        read! (fn [^bytes out off len]
+                (when (nil? out)
+                  (throw (NullPointerException.)))
+                (let [size (alength out)]
+                  (when (or (neg? (long off)) (neg? (long len))
+                            (> (+ (long off) (long len)) size))
+                    (throw (IndexOutOfBoundsException.))))
+                (if (zero? (long len))
+                  0
+                  (loop []
+                    (let [{:keys [^bytes chunk offset closed?]} @state]
+                      (cond
+                        closed? -1
+                        (and chunk (< offset (alength chunk)))
+                        (let [n (min (long len) (- (alength chunk) (long offset)))]
+                          (System/arraycopy chunk offset out off n)
+                          (vreset! state {:chunk chunk :offset (+ offset n) :closed? false})
+                          n)
+                        :else
+                        (if-let [next-chunk (body-recv body)]
+                          (do (vreset! state {:chunk next-chunk :offset 0 :closed? false})
+                              (recur))
+                          (do (vreset! state {:chunk nil :offset 0 :closed? true})
+                              -1)))))))]
+    (proxy [java.io.InputStream] []
+      (read
+        ([] (let [one (byte-array 1)
+                  n   (read! one 0 1)]
+              (if (neg? n) -1 (bit-and 0xFF (aget one 0)))))
+        ([out] (if (nil? out)
+                 (throw (NullPointerException.))
+                 (read! out 0 (alength ^bytes out))))
+        ([out off len] (read! out off len)))
+      (available []
+        (let [{:keys [^bytes chunk offset closed?]} @state]
+          (if (or closed? (nil? chunk)) 0
+              (- (alength chunk) (long offset)))))
+      (close []
+        (vreset! state {:chunk nil :offset 0 :closed? true})
+        (when (instance? ChanRequestBody body)
+          (a/close! (:ch body)))))))
+
 (defn request-body
   "Create a RequestBody plus the channel the parser feeds it.
 
   Backpressure falls out of the channel: the parser pushes with a blocking
-  `>!!`, and while it is parked the socket stays WORKING, so the reactor stops
-  reading and TCP flow-controls the sender. This is the same mechanism
-  teensyp.stream documents, and it is why no explicit pause/resume is needed."
+  `>!!`, suspending its read worker while the channel is full. This stops
+  socket reads and lets TCP flow-control the sender."
   [buffer-size]
   (let [ch (a/chan (max 1 (long buffer-size)))]
     {:ch ch :body (->ChanRequestBody ch)}))
@@ -451,10 +497,13 @@
 (defn- copy-stream-to-sink [in sink]
   (let [tmp (byte-array 8192)]
     (loop []
-      (let [n (.read ^java.io.FileInputStream in tmp 0 8192)]
-        (when (pos? n)
-          (sink-write! sink tmp 0 n)
-          (recur))))))
+      (let [n (.read ^java.io.InputStream in tmp 0 (alength tmp))]
+        (cond
+          (neg? n) nil
+          (zero? n) (throw (ex-info "InputStream returned zero for a nonempty read"
+                                    {:err ::zero-length-stream-read}))
+          :else (do (sink-write! sink tmp 0 n)
+                    (recur)))))))
 
 (extend (Class/forName "[B")
   StreamableBody
@@ -480,6 +529,10 @@
     ;; `extend java.io.File` silently fall through to Object — so a File arm
     ;; would be dead code. (String, nil and the byte-array class do dispatch.)
     (cond
+      (instance? java.io.InputStream body)
+      (with-open [in ^java.io.InputStream body]
+        (copy-stream-to-sink in sink))
+
       (instance? java.io.File body)
       (with-open [in (java.io.FileInputStream. ^java.io.File body)]
         (copy-stream-to-sink in sink))

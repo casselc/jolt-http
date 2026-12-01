@@ -48,6 +48,7 @@
    :max-header-bytes     65536
    :max-header-count     100
    :response-buffer-size 32768
+   :input-stream-body? false
    ;; 4x the response buffer: jolt-tcp rejects a queued write that exceeds the
    ;; remaining write credit, and a full response buffer is queued at once.
    :write-buffer-size    131072
@@ -86,6 +87,8 @@
   - `:response-buffer-size` - the size of the buffer used when constructing the
     response, which must be at least large enough to contain the response
     status line and headers (defaults to 32K)
+  - `:input-stream-body?` - expose request `:body` as a java.io.InputStream
+    instead of the original RequestBody value (defaults to false)
   - `:reuse-address?` - sets the SO_REUSEADDR socket option (default false)
   - `:server-name` - optional override for the local address reported on
     requests (defaults to jolt-tcp's actual local endpoint)
@@ -98,14 +101,9 @@
   [handler & {:as supplied-options}]
   (let [owns-executor? (nil? (:executor supplied-options))
         options  (merge default-options supplied-options)
-        ;; A configurable bounded pool. Capra uses a virtual-thread-per-task
-        ;; executor, but jolt has no M:N virtual threads. In v0.4.15 the
-        ;; cached, virtual-thread, and work-stealing constructor shims all map to
-        ;; one fixed 32-worker implementation, so none provides Capra's scaling
-        ;; semantics. A separate high-concurrency native-I/O workload has ended
-        ;; in Chez's "nonrecoverable invalid memory reference"; that runtime
-        ;; safety case still needs a minimal reproducer. Keep explicit bounded
-        ;; policy here rather than relying on a misleading constructor name.
+        ;; Keep a configurable bounded handler pool. Current Jolt can run a
+        ;; virtual-thread-per-task executor, but this adapter's existing
+        ;; admission bound keeps streaming handler work under explicit control.
         ;;
         ;; Bounding the handler pool does not reintroduce the deadlock that the
         ;; alternate pool was avoiding: jolt-tcp runs write-completion callbacks on

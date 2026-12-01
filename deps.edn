@@ -1,17 +1,15 @@
 ;; jolt-http — a Capra-style HTTP/1.1 server for jolt (Clojure on Chez Scheme).
 ;; An incremental HTTP/1.1 parser and Ring-shaped handler contract layered over
-;; jolt-tcp's jolt.net-backed readiness reactor. Run tests with Jolt v0.8.0
-;; or newer and `jolt -M:test`.
+;; jolt-tcp's transport. Run tests with Jolt v0.8.32 or newer and `jolt -M:test`.
 ;;
-;; jolt.net, reached transitively through jolt-tcp, declares the native socket
-;; libraries it needs. They must NOT be redeclared at the HTTP layer.
+;; The HTTP layer does not declare native socket libraries.
 {:paths ["src" "resources"]
 
- :jolt/min-version "0.8.0"
+ :jolt/min-version "0.8.32"
 
  :jolt/aspects
  {:library {:id casselc/jolt-http
-            :version "3ef772262308bbf6039412366ae80690cec348b0"}
+            :version "0.8.32-port.1"}
   :namespaces [jolt.http.protocol]
   :manifest "resources/META-INF/jolt/aspects/http-server.edn"}
 
@@ -20,16 +18,12 @@
          :git/sha "85f67fb76c4c6d392f5dd51821e458d446ebae01"}}
 
  ;; jolt-hegel is test-time only (property/stateful generation via libhegel), so
- ;; it lives in :extra-deps rather than :deps. Pinned to the reviewed public
- ;; direct-libhegel branch commit. Because the dep is alias-scoped, the installer
- ;; needs the alias too:
- ;; `JOLT_CACHE_DIR=.jolt-cache/jolt-hegel-<sha> jolt -A:test -m hegel.install`
- ;; (the cache is keyed by the pinned SHA so another release cannot reuse its
- ;; compiled namespaces).
+ ;; it lives in :extra-deps rather than :deps. Pin to TraceStore's reviewed
+ ;; jolt-hegel v0.9.0 commit; use the installer from this same pin.
  :aliases {:test {:extra-paths ["test"]
                   :extra-deps {io.github.chucklehead-dev/jolt-hegel
                                {:git/url "https://github.com/chucklehead-dev/jolt-hegel.git"
-                                :git/sha "bcc4d8da54f51d79044d9ad6bcfb09049f9ac27e"}}
+                                :git/sha "14cc9e6a0497ddced375a1135d7685111462375f"}}
                   :main-opts ["-m" "jolt.http.server-test"]}}
 
  :tasks {test "jolt -M:test"}}
