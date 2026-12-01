@@ -30,7 +30,9 @@
             [jolt.http.body :as body]
             [jolt.http.fake-socket :as fs]
             [jolt.http.http-model :as m]
-            [jolt.http.reason :as reason]))
+            [jolt.http.protocol :as protocol]
+            [jolt.http.reason :as reason]
+            [teensyp.buffer :as buf]))
 
 (def ^:private opts
   {:test-cases 200 :database "" :verbosity :quiet})
@@ -134,6 +136,45 @@
   view of a client that wrote in several pieces."
   [conn chunks]
   (doseq [c chunks] (fs/feed-all! conn c)))
+
+(deftest decoded-head-window-matches-strict-byte-reader
+  (with (assoc opts :test-cases 180 :name "protocol/decoded-head-window")
+        [line-size (g/sampled-from [0 1 2 31 127 2046 2047 2048 2049 2200])
+         terminator (g/sampled-from [[] [10] [13 10] [13 13 10]])
+         prefix (g/vector {:max-size 7} (g/octet))]
+    ;; Include nonzero starting positions, arbitrary high bytes and bare CR,
+    ;; and lines on both sides of the 2048-byte window boundary. Replace only
+    ;; generated LF inside the line so the chosen terminator remains visible.
+    (g/let [raw-line (g/vector {:size line-size} (g/octet))
+            tail (g/vector {:max-size 30} (g/octet))
+            visible (g/sampled-from
+                     [0 1 (max 0 (dec line-size)) line-size
+                      (+ line-size (count terminator))
+                      (+ line-size (count terminator) (count tail) 2)])]
+      (let [line (mapv #(if (= % 10) 65 %) raw-line)
+            payload (vec (concat prefix line terminator tail [13 10]))
+            start (count prefix)
+            limit (min (count payload) (+ start visible))
+            reference (buf/wrap (m/->ba payload))
+            candidate (buf/wrap (m/->ba payload))
+            fast-window (var-get #'protocol/decoded-head-window)
+            fast-line (var-get #'protocol/read-head-line)]
+        (buf/set-position! reference start)
+        (buf/set-position! candidate start)
+        (buf/set-limit! reference limit)
+        (buf/set-limit! candidate limit)
+        (let [window (fast-window candidate)]
+          (loop [step 0]
+            (when (< step 4)
+              (let [expected (buf/read-line-strict reference "US-ASCII")
+                    actual (fast-line candidate window)]
+                (h/fprn :line-size line-size :terminator terminator
+                        :visible visible :step step)
+                (is (= expected actual) "line text or bare-LF result matches")
+                (is (= (buf/position reference) (buf/position candidate))
+                    "buffer cursor matches")
+                (when (some? expected)
+                  (recur (inc step)))))))))))
 
 ;; --- 1. framing is invariant under chunking --------------------------------
 

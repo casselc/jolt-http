@@ -162,14 +162,50 @@
 ;; depends on keyword-alias resolution.
 (def ^:private bare-lf :teensyp.buffer/bare-lf)
 
-(defn- read-start-line [state socket buffer max-buffer-size]
+(def ^:private head-window-bytes 2048)
+
+(defn- decoded-head-window
+  "Decode at most one bounded slice at the start of a read invocation. A
+  UTF-8 decode that changes the byte-to-character length cannot be used for
+  buffer offsets or US-ASCII request semantics, so lines in that view take
+  the original strict byte reader instead."
+  [buffer]
+  (let [start (buf/position buffer)
+        n (min head-window-bytes (buf/remaining buffer))]
+    (when (pos? n)
+      (let [decoded (String. ^bytes (:arr buffer) (int start) (int n) "UTF-8")]
+        (when (= n (.length ^String decoded))
+          [start (+ start n) decoded])))))
+
+(defn- read-head-line
+  "Read one start-line or header line from a decoded ASCII-equivalent window.
+  When the line is absent from that window, use read-line-strict over the full
+  live Buffer. Both paths advance position identically, including bare LF."
+  [buffer window]
+  (let [pos (buf/position buffer)]
+    (if (and window (<= (long (nth window 0)) pos)
+             (< pos (long (nth window 1))))
+      (let [start (long (nth window 0))
+            ^String decoded (nth window 2)
+            relative (int (- pos start))
+            lf (.indexOf decoded "\n" relative)]
+        (if (neg? lf)
+          (buf/read-line-strict buffer "US-ASCII")
+          (do
+            (buf/set-position! buffer (+ start lf 1))
+            (if (and (> lf relative) (= \return (.charAt decoded (dec lf))))
+              (subs decoded relative (dec lf))
+              bare-lf))))
+      (buf/read-line-strict buffer "US-ASCII"))))
+
+(defn- read-start-line [state socket buffer max-buffer-size window]
   (when-let [slot (:timing-slot (::conn state))]
     ;; Start at the first available request byte, not when an idle keep-alive
     ;; connection became ready for its next request.
     (when (and (nil? @slot) (buf/has-remaining? buffer))
       (vreset! slot (or (timing/maybe-start! (:timing-recorder (::conn state)))
                         false))))
-  (if-some [line (buf/read-line-strict buffer "US-ASCII")]
+  (if-some [line (read-head-line buffer window)]
     (cond
       ;; RFC 9112 2.2 allows a recipient to accept a lone LF here. jolt-http
       ;; does not: an origin behind a front end that requires CRLF would frame a
@@ -269,7 +305,7 @@
 
 (defn- read-header
   [{:keys [headers] ::keys [header-bytes header-count] :as state}
-   socket buffer max-buffer-size max-header-bytes max-header-count]
+   socket buffer max-buffer-size max-header-bytes max-header-count window]
   ;; Every request has a CRLF terminator after its fields. Recognize that
   ;; bounded two-byte span before decoding a line String and allocating an
   ;; empty byte-array. Keep the same header-limit checks and precedence as the
@@ -292,7 +328,7 @@
           (assoc! state ::step :handler
                   ::header-bytes bytes'
                   :headers (persistent! headers))))
-      (if-some [line (buf/read-line-strict buffer "US-ASCII")]
+      (if-some [line (read-head-line buffer window)]
         ;; The strict line reader's bare-LF sentinel is a keyword, not text. Reject
         ;; it before measuring the line so malformed framing cannot reach `count`.
         (if (= line bare-lf)
@@ -1028,6 +1064,10 @@
       ;; Rebuild the transient: the checks above needed a persistent view.
       (let [request (normalize-content-length request)
             state   (transient request)]
+        ;; The one-decode window pays off only when a connection serves more
+        ;; requests. Keep the first response on the strict byte-reader path so
+        ;; short-lived new connections do not pay for an unused shared window.
+        (vreset! (:seen-request? (::conn request)) true)
         (when-let [slot (:timing-slot (::conn request))]
           (when-let [trace @slot]
             (timing/mark-parse! trace)))
@@ -1299,6 +1339,7 @@
             remote :remote-address} (tcp/socket-info socket)]
        (init-request
         (cond-> {:response-buffer (buf/buffer response-buffer-size)
+         :seen-request?   (volatile! false)
          :base-request    {:scheme      :http
                            ;; getsockname is authoritative for an ephemeral
                            ;; bind. The configured value remains the fallback
@@ -1316,13 +1357,19 @@
      ;; Captured once, before stepping: an error step yields a plain map that
      ;; carries no ::conn, and reading it back off a spent transient would fail.
      ;; The connection's response buffer is needed to write the error response.
-     (let [conn (::conn state)]
+     (let [conn (::conn state)
+           step (::step state)
+           window (when (and conn @(:seen-request? conn)
+                             (or (= step :start-line)
+                                 (= step :headers)
+                                 (and (= step :buffer) @(::done state))))
+                    (decoded-head-window buffer))]
        (loop [state state]
          (if-some [new-state
                    (case (::step state)
-                     :start-line (read-start-line state socket buffer max-buf-size)
+                     :start-line (read-start-line state socket buffer max-buf-size window)
                      :headers    (read-header state socket buffer max-buf-size
-                                              max-header-bytes max-header-count)
+                                              max-header-bytes max-header-count window)
                      :handler    (run-ring-handler handler state socket buffer opts)
                      :body       (read-body state socket buffer)
                      :buffer     (buffer-reads state socket buffer)
