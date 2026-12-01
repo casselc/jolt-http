@@ -168,6 +168,7 @@ by an explicit `instance?` test internally.
 | `:pool-size`            | Handler executor workers or fiber carriers           | 32          |
 | `:port`                 | The port number to listen on                         | 80          |
 | `:read-buffer-size`     | Read buffer size; bounds one request/header line     | 8K          |
+| `:request-timing`       | Opt-in sampled slow-request phase recorder           | disabled    |
 | `:max-header-bytes`     | Maximum aggregate header-section bytes incl. CRLF    | 64K         |
 | `:max-header-count`     | Maximum number of request header fields              | 100         |
 | `:recv-buffer-size`     | The receive buffer size (i.e. the SO_RCVBUF option)  |             |
@@ -179,6 +180,50 @@ by an explicit `instance?` test internally.
 | `:stream-queue-size`    | Request body chunks buffered before backpressure     | 8           |
 | `:write-buffer-size`    | The write buffer size in bytes                       | 128K        |
 | `:write-queue-size`     | The maximum number of writes that can be queued      | 64          |
+
+### Slow-request phase timing
+
+To collect sampled slow-request exemplars while investigating tail latency:
+
+```clojure
+(http/run-server handler
+  :port 3000
+  :request-timing {:threshold-ms 10
+                   :sample-every 100
+                   :queue-size 256
+                   :reporter (fn [event] (prn event))})
+```
+
+The option is disabled by default. Each selected request records nanosecond
+durations for `:parse` (first byte to validated headers), `:dispatch` (through
+actual handler entry), `:handler` (through first accepted response),
+`:serialize-and-queue` (through the final response buffer enqueue), and
+`:write-callback` (through an ordered jolt-tcp completion callback). The event
+also carries an ID scoped to this server, method, URI, status, optional
+`X-Request-ID` as `:client-request-id`, and total duration. `:write-callback`
+includes TCP callback executor scheduling; it does
+not prove that the peer received the bytes. A failed write or closed socket may
+leave an exemplar unfinished. Malformed requests rejected before Ring dispatch
+are outside this recorder's scope.
+
+The recorder samples every Nth request (`:sample-every`, default 100), reports
+only samples at or above `:threshold-ms` (default 10), and sends events to one
+daemon reporter through a fixed `:queue-size` (default 256). Full queues drop
+events without blocking requests; `jolt.http.timing/stats` on the returned
+server's `:timing-recorder` reports `:seen`, `:selected`, `:offered`,
+`:reported`, and `:dropped`. Use `:sample-every 1` to observe *every* request
+that crosses the threshold, including a p99 exemplar; this adds one ordered
+zero-byte TCP write barrier per response and should be measured on the target
+workload. The recorder and its worker stop with `http/stop-server`.
+
+Apache `hey -o csv` supplies individual client latency rows, but hey does not
+send a unique ID for each request (`-H` repeats one static value). Under
+concurrent keep-alive traffic a CSV row cannot be matched reliably to one
+server event by its timestamp alone. Compare distributions or time windows;
+use a client that sends a distinct `X-Request-ID` per request when exact
+cross-side correlation is required. Jolt's `jolt.profile/sample!` remains a
+global CPU sample, so its stacks cannot be assigned to these per-request IDs
+and blocked fiber time is absent from CPU samples.
 
 ## Conformance and hardening
 

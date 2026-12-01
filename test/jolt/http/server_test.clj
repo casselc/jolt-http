@@ -18,6 +18,7 @@
             [jolt.http.http-model :as model]
             [jolt.http.protocol :as protocol]
             [jolt.http.server :as http]
+            [jolt.http.timing :as timing]
             [teensyp.ffi-net :as net]
             [teensyp.server :as tcp]
             ;; Loaded for their side effects on the run: the deftests below are
@@ -252,6 +253,89 @@
 
 (defn- get-request [path & {:keys [host] :or {host "localhost"}}]
   (str "GET " path " HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n"))
+
+(declare status-of)
+
+(defn- test-request-timing
+  []
+  (let [events (atom [])
+        handler (fn [request]
+                  ;; Diagnostics must not change the public Ring request keys.
+                  (check "timing does not add Ring keys"
+                         nil (:jolt.http.timing/trace request))
+                  {:status 200 :headers {"Content-Type" "text/plain"}
+                   :body "ok"})
+        srv (http/run-server handler :port 0 :reuse-address? true
+                             :request-timing {:threshold-ms 0
+                                              :sample-every 1
+                                              :queue-size 2
+                                              :reporter #(swap! events conj %)})
+        recorder (:timing-recorder srv)]
+    (try
+      (check "timed response succeeds" 200
+             (status-of (request (:port srv)
+                                 "GET /timed HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: probe-1\r\nConnection: close\r\n\r\n")))
+      (loop [tries 0]
+        (when (and (empty? @events) (< tries 100))
+          (Thread/sleep 10)
+          (recur (inc tries))))
+      (let [event (first @events)
+            phases (:phases-ns event)]
+        (check "timed request method" :get (:method event))
+        (check "timed request URI" "/timed" (:uri event))
+        (check "timed caller request ID" "probe-1"
+               (:client-request-id event))
+        (check "timed response status" 200 (:status event))
+        (check "timed write callback" :written (:write-outcome event))
+        (check-pred "timed request total positive" pos? (:total-ns event))
+        (check-pred "timed phases complete and nonnegative"
+                    #(and (every? some? (vals %))
+                          (every? (fn [n] (<= 0 n)) (vals %)))
+                    phases)
+        (check "timed phases partition total"
+               (:total-ns event) (reduce + (vals phases)))
+        (check "timed request selected" 1 (:selected (timing/stats recorder)))
+        (check "timed request reported" 1 (:reported (timing/stats recorder))))
+      (finally
+        (http/stop-server srv)
+        (check "timing worker stopped" true (.isTerminated (:worker recorder))))))
+  (let [recorder (timing/start! {:sample-every 2 :threshold-ms 1000000000
+                                 :queue-size 1 :reporter (fn [_] nil)})]
+    (try
+      (check "first request unsampled" nil (timing/maybe-start! recorder))
+      (check-pred "second request sampled" some? (timing/maybe-start! recorder))
+      (check "third request unsampled" nil (timing/maybe-start! recorder))
+      (check "sample accounting" [3 1]
+             ((juxt :seen :selected) (timing/stats recorder)))
+      (finally (timing/stop! recorder))))
+  (let [entered (promise)
+        release (promise)
+        srv (http/run-server (fn [_] {:status 200 :headers {} :body "ok"})
+                             :port 0 :reuse-address? true
+                             :request-timing
+                             {:threshold-ms 0 :sample-every 1 :queue-size 1
+                              :reporter (fn [_]
+                                          (deliver entered true)
+                                          (deref release 3000 nil))})
+        recorder (:timing-recorder srv)]
+    (try
+      (check "slow reporter first response" 200
+             (status-of (request (:port srv) (get-request "/first"))))
+      (check "slow reporter started" true (deref entered 2000 false))
+      (doseq [n (range 4)]
+        (check (str "slow reporter response " n) 200
+               (status-of (request (:port srv) (get-request (str "/" n))))))
+      (loop [tries 0]
+        (when (and (zero? (:dropped (timing/stats recorder))) (< tries 100))
+          (Thread/sleep 10)
+          (recur (inc tries))))
+      (check-pred "slow reporter drops on bounded queue" pos?
+                  (:dropped (timing/stats recorder)))
+      (check-pred "report queue capacity stays one" #(<= % 1)
+                  (.size (:queue recorder)))
+      (finally
+        (deliver release true)
+        (http/stop-server srv)))))
 
 (defn- status-of [resp]
   (when-let [line (first (str/split-lines (or resp "")))]
@@ -1712,6 +1796,7 @@
    ["date formatting"      test-date-formatting]
    ["charset parsing"      test-charset-parsing]
    ["basic response"       test-basic]
+   ["request timing"       test-request-timing]
    ["request map"          test-request-map]
    ["request methods"      test-methods]
    ["request headers"      test-headers]
