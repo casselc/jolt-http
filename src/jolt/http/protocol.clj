@@ -491,8 +491,15 @@
   the injected text is typically attacker-controlled data that a handler placed
   into a header without escaping it."
   [v]
-  (some (fn [c] (or (= c (char 13)) (= c (char 10)) (= c (char 0))))
-        (str v)))
+  (let [^String s (str v)
+        n (.length s)]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (int (.charAt s i))]
+          (if (or (= c 13) (= c 10) (zero? c))
+            true
+            (recur (inc i))))
+        false))))
 
 (defn- invalid-response-headers
   "The offending [name value] pairs of a response, or nil when it is safe."
