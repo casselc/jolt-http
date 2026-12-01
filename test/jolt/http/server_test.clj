@@ -538,6 +538,109 @@
                                          (str/split-lines %))))
                     resp)))))
 
+(defn- test-response-header-cache-contract []
+  (let [shared {"X-Shared" "fixed" "Content-Type" "text/plain"}]
+    (with-server (fn [request]
+                   {:status (case (:uri request)
+                              "/created" 201
+                              "/invalid-status" "200"
+                              200)
+                    :headers shared :body (:uri request)})
+      (fn [p]
+        (doseq [path ["/one" "/two" "/created"]]
+          (let [resp (request p (get-request path))]
+            (check (str "shared immutable headers stay current: " path)
+                   "fixed" (header-of resp "X-Shared"))
+            (check (str "shared headers do not cache body: " path)
+                   path (body-of resp))
+            (check (str "shared headers do not cache status: " path)
+                   (if (= path "/created") 201 200) (status-of resp))))
+        (check "invalid status fails closed after shared-header cache hits" 500
+               (status-of (request p (get-request "/invalid-status")))))))
+  (let [framing {"Content-Length" "3"}]
+    (with-server (fn [request]
+                   {:status 200 :headers framing
+                    :body (if (= "/one" (:uri request)) "one" "two")})
+      (fn [p]
+        (check "reused explicit framing keeps first body" "one"
+               (body-of (request p (get-request "/one"))))
+        (check "reused explicit framing keeps second body" "two"
+               (body-of (request p (get-request "/two")))))))
+  (let [invalid {"X-Unsafe" "ok\r\nX-Injected: yes"}]
+    (with-server {:handler (fn [_] {:status 200 :headers invalid :body "ok"})
+                  :error-logger (fn [_])}
+      (fn [p]
+        (dotimes [_ 2]
+          (let [resp (request p (get-request "/"))]
+            (check "reused unsafe headers still fail closed" 500 (status-of resp))
+            (check "reused unsafe headers cannot inject a field" nil
+                   (header-of resp "X-Injected")))))))
+  (let [headers (java.util.HashMap.)]
+    (.put headers "X-Dynamic" "first")
+    (with-server {:handler (fn [_] {:status 200 :headers headers :body "ok"})
+                  :error-logger (fn [_])}
+      (fn [p]
+        (check "mutable map initial value" "first"
+               (header-of (request p (get-request "/")) "X-Dynamic"))
+        (.put headers "X-Dynamic" "second")
+        (check "mutable map changed value" "second"
+               (header-of (request p (get-request "/")) "X-Dynamic"))
+        (.put headers "X-Dynamic" "bad\r\nX-Injected: yes")
+        (let [resp (request p (get-request "/"))]
+          (check "mutable map changed to invalid still fails closed"
+                 500 (status-of resp))
+          (check "mutable map invalid value cannot inject" nil
+                 (header-of resp "X-Injected"))))))
+  (let [value (StringBuilder. "first")
+        headers {"X-Dynamic" value}]
+    (with-server (fn [_] {:status 200 :headers headers :body "ok"})
+      (fn [p]
+        (check "persistent map with mutable value starts current" "first"
+               (header-of (request p (get-request "/")) "X-Dynamic"))
+        (.setLength value 0)
+        (.append value "second")
+        (check "persistent map with mutable value is not cached" "second"
+               (header-of (request p (get-request "/")) "X-Dynamic")))))
+  (let [headers {"X-Label" "café" "X-Repeated" ["one" "two"]}]
+    (with-server (fn [_] {:status 200 :headers headers :body "ok"})
+      (fn [p]
+        (dotimes [_ 2]
+          (let [resp (request p (get-request "/"))]
+            (check "cached non-ASCII header uses ASCII replacement" "caf?"
+                   (header-of resp "X-Label"))
+            (check "cached vector header emits twice" 2
+                   (count (re-seq #"(?i)X-Repeated:" resp))))))))
+  (let [headers {"X-Large" (apply str (repeat 5000 "a"))}]
+    (with-server (fn [_] {:status 200 :headers headers :body "ok"})
+      (fn [p]
+        (check "oversize cache candidate still uses normal header writer"
+               5000
+               (count (header-of (request p (get-request "/")) "X-Large"))))))
+  ;; A response aspect can replace the sanitized header map while the request
+  ;; is active. The wire cache must key that actual map, never the handler's
+  ;; source map alone.
+  (let [original (var-get #'protocol/sanitize-response)
+        replace? (atom false)
+        advice (fn [response]
+                 (let [[safe problems] (original response)]
+                   [(if @replace?
+                      (assoc safe :headers {"X-Aspect" "replaced"})
+                      safe)
+                    problems]))]
+    (with-redefs-fn {#'protocol/sanitize-response advice}
+      (fn []
+        (with-server (fn [_] {:status 200 :headers {"X-Original" "present"}
+                              :body "ok"})
+          (fn [p]
+            (check "aspect sees original headers first" "present"
+                   (header-of (request p (get-request "/")) "X-Original"))
+            (reset! replace? true)
+            (let [resp (request p (get-request "/"))]
+              (check "aspect replacement reaches wire" "replaced"
+                     (header-of resp "X-Aspect"))
+              (check "aspect replacement does not retain cached old field" nil
+                     (header-of resp "X-Original")))))))))
+
 (defn- test-response-metadata-fails-closed []
   (with-server
     {:error-logger (fn [_])
@@ -1859,6 +1962,7 @@
    ["request methods"      test-methods]
    ["request headers"      test-headers]
    ["response headers"     test-response-headers]
+   ["response header cache contract" test-response-header-cache-contract]
    ["response metadata"    test-response-metadata-fails-closed]
    ["body types"           test-body-types]
    ["offset streamable body" test-guarded-offset-streamable-body]
