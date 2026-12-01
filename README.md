@@ -226,6 +226,58 @@ markers (or one zero-byte write barrier when TCP diagnostics are off) per
 response and should be measured on the target workload. The recorder and its
 worker stop with `http/stop-server`.
 
+#### Optional OTel correlation
+
+The `:otel` alias adds an optional reporter backed by `casselc/otel`; the core
+HTTP dependency does not load OTel. Initialize the OTel SDK in your application
+and pass one logger from the stable `io.github.casselc/jolt-http.timing` scope:
+
+```clojure
+(require '[jolt.http.server :as http]
+         '[jolt.http.timing.otel :as slow-otel]
+         '[otel.propagation :as propagation]
+         '[otel.sdk :as sdk]
+         '[otel.trace :as trace])
+
+;; Configure OTLP export with sdk/init! in application startup first.
+(def tracer (sdk/tracer "my-service.http"))
+(def slow-logger (sdk/logger slow-otel/scope-name))
+
+(defn traced-handler [request]
+  (let [parent (propagation/extract-context
+                propagation/trace-context (:headers request))]
+    (trace/with-span [_ tracer "HTTP request" {:kind :server :parent parent}]
+      (slow-otel/capture-current! request)
+      (my-ring-handler request))))
+
+(def server
+  (http/run-server traced-handler
+    :port 3000
+    :request-timing {:threshold-ms 20 :sample-every 100
+                     :reporter (slow-otel/reporter slow-logger)}))
+
+;; At application shutdown: (http/stop-server server), then (sdk/shutdown!).
+```
+
+Run with the `:otel` alias (for example, `jolt -A:otel -m my-service.main`).
+`capture-current!` belongs inside the current server span and works in
+middleware or a handler. It copies only a validated W3C trace ID, span ID, and
+trace flags into the selected request's internal timing trace. The bounded
+reporter worker later reconstructs a non-recording span context and emits one
+OTel warning log with those exact IDs and the request's completion wall time,
+even if the worker runs later. Oscope can show the log in the trace
+viewer; its body has the numeric phase breakdown, and its attributes contain
+numeric milestones and status. The log omits raw URI, query, request headers,
+and `X-Request-ID`. Application code owns SDK initialization, export, and
+shutdown. For async Ring handlers, call `capture-current!` while the server
+span is current, before handing work to another thread. The existing HTTP
+aspect provider could call this hook inside its server-span wrapper once its
+manifest and aspect compiler are updated for this HTTP release.
+
+The optional bridge test runs with
+`jolt -A:otel:test -m jolt.http.timing-otel-test`. It uses memory exporters and
+real loopback requests to check synchronous and asynchronous correlation.
+
 Apache `hey -o csv` supplies individual client latency rows, but hey does not
 send a unique ID for each request (`-H` repeats one static value). Under
 concurrent keep-alive traffic a CSV row cannot be matched reliably to one

@@ -3,14 +3,39 @@
   recorder or call nanoTime. Observations are handed to one daemon reporter
   through a nonblocking bounded queue."
   (:require [teensyp.buffer :as buf]
-            [teensyp.server :as tcp])
+            [teensyp.server :as tcp]
+            [jolt.host :as host])
   (:import (java.util.concurrent ArrayBlockingQueue Executors ThreadFactory TimeUnit)
            (java.util.concurrent.atomic AtomicLong)))
 
 (defrecord Recorder [queue worker running? sample-every threshold-ns reporter
                      seen selected offered reported dropped next-id])
 (defrecord Trace [recorder id started-ns parse-ns handler-ns response-ns queued-ns
-                  queued? write-marker])
+                  queued? write-marker correlation])
+
+(def ^:private trace-id-pattern #"[0-9a-f]{32}")
+(def ^:private span-id-pattern #"[0-9a-f]{16}")
+
+(defn correlate!
+  "Associate a selected request with the current server span's identity.
+  `span-context` is a map with W3C :trace-id, :span-id and :trace-flags. Invalid
+  or absent IDs are ignored. No OTel namespace is loaded by this core API."
+  [request {:keys [trace-id span-id trace-flags]}]
+  (when-let [trace (-> request meta ::trace)]
+    (when (and (string? trace-id)
+               (= 32 (count trace-id))
+               (re-matches trace-id-pattern trace-id)
+               (not= trace-id "00000000000000000000000000000000")
+               (string? span-id)
+               (= 16 (count span-id))
+               (re-matches span-id-pattern span-id)
+               (not= span-id "0000000000000000")
+               (integer? trace-flags)
+               (<= 0 trace-flags 255))
+      (vreset! (:correlation trace)
+               {:trace-id trace-id :span-id span-id
+                :trace-flags trace-flags})
+      true)))
 
 (defn- positive-int [label n]
   (when-not (and (integer? n) (<= 1 n 2147483647))
@@ -77,7 +102,8 @@
       (.incrementAndGet ^AtomicLong (:selected rec))
       (->Trace rec (.incrementAndGet ^AtomicLong (:next-id rec))
                (System/nanoTime) (volatile! 0) (volatile! 0)
-               (volatile! 0) (volatile! 0) (atom false) (volatile! nil)))))
+               (volatile! 0) (volatile! 0) (atom false) (volatile! nil)
+               (volatile! nil)))))
 
 (defn mark-parse! [trace]
   (vreset! (:parse-ns trace) (System/nanoTime)))
@@ -112,6 +138,8 @@
                    :client-request-id client-request-id
                    :write-outcome outcome
                    :write-diagnostics diagnostic
+                   :trace-context @(:correlation trace)
+                   :completed-at-unix-ns (host/wall-nanos)
                    :total-ns total
                    :phases-ns {:parse (duration parse (:started-ns trace))
                                :dispatch (duration handler parse)
