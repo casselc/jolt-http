@@ -18,10 +18,27 @@
      :headers {"Content-Type" "text/plain"}
      :body "not found"}))
 
+(defn prepared-app []
+  (let [plaintext (http/prepare-response
+                   {:status 200 :headers {"Content-Type" "text/plain"}
+                    :body plaintext-body})
+        json (http/prepare-response
+              {:status 200 :headers {"Content-Type" "application/json"}
+               :body json-body})]
+    (fn [{:keys [request-method uri]}]
+      (case [request-method uri]
+        [:get "/plaintext"] plaintext
+        [:get "/json"] json
+        {:status 404 :headers {"Content-Type" "text/plain"}
+         :body "not found"}))))
+
 (defn -main [& _]
   (let [port (Long/parseLong (or (System/getenv "PORT") "8084"))
-        pool-size (Long/parseLong (or (System/getenv "POOL_SIZE") "32"))]
-    (http/run-server app :port port :reuse-address? true
+        pool-size (Long/parseLong (or (System/getenv "POOL_SIZE") "32"))
+        handler (if (= "1" (System/getenv "PREPARED_RESPONSE"))
+                  (prepared-app)
+                  app)]
+    (http/run-server handler :port port :reuse-address? true
                      :pool-size pool-size
                      :handler-dispatch
                      (keyword (or (System/getenv "HANDLER_DISPATCH") "executor")))

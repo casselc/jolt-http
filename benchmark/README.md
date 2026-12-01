@@ -43,6 +43,12 @@ handler executor size). Keep the mode and pool size fixed across comparisons.
 On this host the fiber mode helped the 10-connection cell but reduced
 throughput at 100 connections, so it is not the benchmark default.
 
+For jolt-http only, `PREPARED_RESPONSE=1` changes the benchmark handler's
+`/plaintext` and `/json` values to opt-in prepared responses. Leave it unset
+for ordinary Ring maps. Run the two settings in alternating order with the
+same Jolt version, pool size, client settings, and warmup; `benchmark/run.sh`
+checks the exact response body and content type before measuring each cell.
+
 Capra is the separate `benchmark/minimal-ring-capra` Clojure CLI project,
 pinned to `dev.weavejester/capra` 0.1.4. Run it alone with
 `SERVERS=capra benchmark/run.sh`. It requires a JVM with virtual threads
