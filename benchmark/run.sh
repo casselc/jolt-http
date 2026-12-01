@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Four-server HTTP/1.1 matrix with identical bare handlers and hey workload.
+# HTTP/1.1 matrix with identical bare handlers and hey workload.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PLUMERIA_ROOT="${PLUMERIA_ROOT:-$ROOT/../plumeria}"
 JOLT="${JOLT:-jolt}"
 HEY="${HEY:-hey}"
-SERVERS="${SERVERS:-undertow jetty plumeria jolt-http}"
+SERVERS="${SERVERS:-undertow jetty capra plumeria jolt-http}"
 UNDERTOW_PORT="${UNDERTOW_PORT:-8080}"
 PLUMERIA_PORT="${PLUMERIA_PORT:-8081}"
 JETTY_PORT="${JETTY_PORT:-8082}"
+CAPRA_PORT="${CAPRA_PORT:-8086}"
 JOLT_HTTP_PORT="${JOLT_HTTP_PORT:-8084}"
 C_LIST="${C_LIST:-10 100}"
+MODES="${MODES:-plain ka}"
 N="${N:-20000}"
+WARMUP_N="${WARMUP_N:-2000}"
 HEY_TIMEOUT="${HEY_TIMEOUT:-90s}"
 SETTLE="${SETTLE:-1}"
 SETTLE_TW="${SETTLE_TW:-500}"
@@ -20,21 +23,27 @@ SETTLE_MAX="${SETTLE_MAX:-90}"
 
 for name in $SERVERS; do
   case "$name" in
-    undertow|jetty|plumeria|jolt-http) ;;
+    undertow|jetty|capra|plumeria|jolt-http) ;;
     *) echo "unknown server: $name" >&2; exit 2;;
+  esac
+done
+for mode in $MODES; do
+  case "$mode" in
+    plain|ka) ;;
+    *) echo "unknown mode: $mode" >&2; exit 2;;
   esac
 done
 for tool in cmp curl ss timeout; do
   command -v "$tool" >/dev/null || { echo "missing $tool" >&2; exit 2; }
 done
 command -v "$HEY" >/dev/null || { echo "missing HEY=$HEY" >&2; exit 2; }
-if [[ " $SERVERS " == *" undertow "* || " $SERVERS " == *" jetty "* ]]; then
+if [[ " $SERVERS " == *" undertow "* || " $SERVERS " == *" jetty "* || " $SERVERS " == *" capra "* ]]; then
   command -v clojure >/dev/null || { echo "missing clojure" >&2; exit 2; }
 fi
 if [[ " $SERVERS " == *" plumeria "* || " $SERVERS " == *" jolt-http "* ]]; then
   command -v "$JOLT" >/dev/null || { echo "missing JOLT=$JOLT" >&2; exit 2; }
 fi
-if [[ " $SERVERS " != " jolt-http " ]]; then
+if [[ " $SERVERS " == *" undertow "* || " $SERVERS " == *" jetty "* || " $SERVERS " == *" plumeria "* ]]; then
   [[ -f "$PLUMERIA_ROOT/benchmark/run.sh" ]] || {
     echo "PLUMERIA_ROOT is not a Plumeria checkout: $PLUMERIA_ROOT" >&2; exit 2;
   }
@@ -44,6 +53,7 @@ port_for() {
   case "$1" in
     undertow) echo "$UNDERTOW_PORT";;
     jetty) echo "$JETTY_PORT";;
+    capra) echo "$CAPRA_PORT";;
     plumeria) echo "$PLUMERIA_PORT";;
     jolt-http) echo "$JOLT_HTTP_PORT";;
   esac
@@ -72,6 +82,7 @@ start_server() {
   case "$name" in
     undertow) (cd "$PLUMERIA_ROOT/benchmark/minimal-ring-undertow" && exec env PORT="$port" clojure -M:run) >"$log" 2>&1 & ;;
     jetty) (cd "$PLUMERIA_ROOT/benchmark/minimal-ring-jetty" && exec env PORT="$port" clojure -M:run) >"$log" 2>&1 & ;;
+    capra) (cd "$ROOT/benchmark/minimal-ring-capra" && exec env PORT="$port" clojure -M:run) >"$log" 2>&1 & ;;
     plumeria) (cd "$PLUMERIA_ROOT" && exec env PORT="$port" JOLT_PWD="$PLUMERIA_ROOT" JOLT_QUIET=1 "$JOLT" -m bench-server) >"$log" 2>&1 & ;;
     jolt-http) (cd "$ROOT" && exec env PORT="$port" JOLT_PWD="$ROOT" JOLT_QUIET=1 "$JOLT" -M:bench) >"$log" 2>&1 & ;;
   esac
@@ -153,11 +164,11 @@ run_cell() {
 }
 
 for port in "${ports[@]}"; do
-  "$HEY" -n 2000 -c 10 "http://127.0.0.1:$port/plaintext" >/dev/null 2>&1 || true
+  "$HEY" -n "$WARMUP_N" -c 10 "http://127.0.0.1:$port/plaintext" >/dev/null 2>&1 || true
 done
 printf '%-18s %-5s %-8s %12s\n' SERVER MODE CONC REQ/S
 for c in $C_LIST; do
-  for mode in plain ka; do
+  for mode in $MODES; do
     for name in $SERVERS; do run_cell "$name" "$mode" "$c" /plaintext; done
   done
 done
