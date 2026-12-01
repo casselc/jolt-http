@@ -1064,6 +1064,10 @@
       ;; Rebuild the transient: the checks above needed a persistent view.
       (let [request (normalize-content-length request)
             state   (transient request)]
+        ;; The one-decode window pays off only when a connection serves more
+        ;; requests. Keep the first response on the strict byte-reader path so
+        ;; short-lived new connections do not pay for an unused shared window.
+        (vreset! (:seen-request? (::conn request)) true)
         (when-let [slot (:timing-slot (::conn request))]
           (when-let [trace @slot]
             (timing/mark-parse! trace)))
@@ -1335,6 +1339,7 @@
             remote :remote-address} (tcp/socket-info socket)]
        (init-request
         (cond-> {:response-buffer (buf/buffer response-buffer-size)
+         :seen-request?   (volatile! false)
          :base-request    {:scheme      :http
                            ;; getsockname is authoritative for an ephemeral
                            ;; bind. The configured value remains the fallback
@@ -1353,7 +1358,11 @@
      ;; carries no ::conn, and reading it back off a spent transient would fail.
      ;; The connection's response buffer is needed to write the error response.
      (let [conn (::conn state)
-           window (when (#{:start-line :headers} (::step state))
+           step (::step state)
+           window (when (and conn @(:seen-request? conn)
+                             (or (= step :start-line)
+                                 (= step :headers)
+                                 (and (= step :buffer) @(::done state))))
                     (decoded-head-window buffer))]
        (loop [state state]
          (if-some [new-state
