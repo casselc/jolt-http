@@ -10,12 +10,11 @@
   differs from Capra is jolt-specific and confined to a few places:
 
   - `java.nio.ByteBuffer` becomes `teensyp.buffer`.
-  - The response buffer is allocated **per connection**, not per thread: jolt
-    has no usable `ThreadLocal` constructor. jolt-tcp calls a connection's
-    handler arities serially, so a per-connection buffer needs no locking.
-  - Request bodies are a channel-backed `RequestBody` rather than an
-    InputStream, so Capra's `input-stream-handler` machinery is replaced by
-    pushing chunks onto a channel."
+  - The response buffer is allocated **per connection**. jolt-tcp calls a
+    connection's handler arities serially, so it needs no locking.
+  - Request bodies are channel-backed `RequestBody` values by default, with
+    an optional InputStream view. The parser pushes bounded chunks onto the
+    channel while the handler consumes them."
   (:require [clojure.string :as str]
             [jolt.http.body :as body]
             [jolt.http.date :as date]
@@ -749,11 +748,17 @@
        (ring-handler request respond raise)
        (finally (vreset! handler-returned? true))))))
 
+(defn- request-body-for-handler [request-body opts]
+  (if (:input-stream-body? opts)
+    (body/as-input-stream request-body)
+    request-body))
+
 (defn- run-simple-handler [ring-handler state socket read-buffer opts]
   (let [conn    (::conn state)
         buffer  (:response-buffer conn)
         done    (volatile! false)
-        request (assoc (->ring-request state) :body (body/empty-request-body))]
+        request (assoc (->ring-request state) :body
+                       (request-body-for-handler (body/empty-request-body) opts))]
     (invoke-handler ring-handler request socket done buffer read-buffer opts)
     {::step :buffer, ::done done, ::conn conn}))
 
@@ -763,7 +768,8 @@
         done      (volatile! false)
         handled   (atom false)
         {:keys [ch body]} (body/request-body (:stream-queue-size opts))
-        request   (assoc (->ring-request state) :body body)
+        request   (assoc (->ring-request state) :body
+                         (request-body-for-handler body opts))
         headers   (:headers request)]
     ;; The handler runs on its own pool thread so the reactor's read arity can
     ;; keep feeding the body channel while the handler consumes it.
@@ -1080,7 +1086,7 @@
   "Between requests: only start parsing the next one once the previous response
   has been fully written (keep-alive / pipelining)."
   [{::keys [done conn]} socket buffer]
-  (when @done
+  (if @done
     (if (and (tcp/peer-eof-notified? socket) (not (buf/has-remaining? buffer)))
       ;; Nothing more can arrive and nothing is left unparsed; the response is
       ;; out, so release the socket rather than holding it open waiting for a
@@ -1088,7 +1094,15 @@
       ;; closing on peer-closed? alone dropped every pipelined request after the
       ;; first.
       (do (tcp/close socket) {::step :done})
-      (init-request conn))))
+      (init-request conn))
+    (do
+      ;; The fiber transport must park before it reads the next network byte:
+      ;; a complete pipeline may already be in `buffer`, with no further byte
+      ;; to wake a blocked read. A completion can race this pause, so recheck
+      ;; after publishing it and restore reads if completion already won.
+      (tcp/pause-reads socket)
+      (when @done (tcp/resume-reads socket))
+      nil)))
 
 (defn- write-error-response [{::keys [error request handled]} socket conn opts]
   (let [done    (volatile! false)

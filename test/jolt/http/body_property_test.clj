@@ -316,6 +316,20 @@
       (swap! log into (subvec (m/->octets bs) off (+ (long off) (long len)))))
     (sink-close! [_] (swap! log identity))))
 
+(deftest input-stream-response-closes-after-copy
+  (let [source (java.io.ByteArrayInputStream. (.getBytes "stream-body" "UTF-8"))
+        closes (atom 0)
+        stream (proxy [java.io.InputStream] []
+                 (read
+                   ([] (.read source))
+                   ([out] (.read source out))
+                   ([out off len] (.read source out off len)))
+                 (close [] (swap! closes inc) (.close source)))
+        wire   (atom [])]
+    (body/write-body-to-sink stream {} (recording-sink wire))
+    (is (= (m/->octets (.getBytes "stream-body" "UTF-8")) @wire))
+    (is (= 1 @closes))))
+
 (deftest coalescing-sink-bounds-sequential-write-handoffs
   (let [payload (vec (range 201))
         chunks  (mapv (fn [n]
@@ -502,6 +516,24 @@
           @feeder
           (h/fprn :minimal-chunk-sizes (mapv count chunks))
           (is (= (vec (apply concat chunks)) got)))))
+
+(deftest request-body-input-stream-preserves-chunk-bytes
+  (with (assoc opts :test-cases 100 :name "body/as-input-stream")
+        [chunks (g/vector {:max-size 8} (g/vector {:min-size 1 :max-size 256} (g/octet)))]
+    (let [{:keys [ch body]} (body/request-body (max 1 (count chunks)))
+          feeder (future (doseq [c chunks] (a/>!! ch (m/->ba c)))
+                         (a/close! ch))
+          stream (body/as-input-stream body)
+          got    (m/->octets (.readAllBytes ^java.io.InputStream stream))]
+      @feeder
+      (.close ^java.io.InputStream stream)
+      (h/fprn :minimal-chunk-sizes (mapv count chunks))
+      (is (= (vec (apply concat chunks)) got)))))
+
+(deftest request-body-input-stream-rejects-null-destination
+  (let [^java.io.InputStream stream (body/as-input-stream (body/empty-request-body))]
+    (is (thrown? NullPointerException (.read stream nil)))
+    (is (thrown? NullPointerException (.read stream nil 0 0)))))
 
 (deftest request-body-decodes-as-utf8
   (with (assoc opts :test-cases 100 :name "body/request-body-string")

@@ -1,5 +1,5 @@
 {:schema 1
- :library {:id casselc/jolt-http :version "3ef772262308bbf6039412366ae80690cec348b0"}
+ :library {:id casselc/jolt-http :version "0.8.32-port.1"}
  :aspects
  [{:id :http/server-ring-handler
    :match {:arity 8 :entry jolt.http.protocol/invoke-handler}

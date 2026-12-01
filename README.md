@@ -1,8 +1,8 @@
 # jolt-http
 
-A [Capra][]-style HTTP/1.1 server for **[jolt][]** (Clojure on Chez Scheme) — no
-JVM, no Java NIO. It layers an incremental HTTP/1.1 parser and a Ring-shaped
-handler contract over [jolt-tcp][]'s `jolt.net`-backed readiness reactor.
+A [Capra][]-style HTTP/1.1 server for **[jolt][]** (Clojure on Chez Scheme). It
+layers an incremental HTTP/1.1 parser and a Ring-shaped handler contract over
+[jolt-tcp][]'s fiber-aware socket transport.
 
 This is to Capra what jolt-tcp is to teensyp: a native reimplementation of the
 adapter over jolt-tcp's owned sockets. It replaces [ring-chez-adapter][], which read
@@ -71,6 +71,10 @@ open, restore it when a callback runs on another thread, observe the response
 jolt-http actually accepted, and finish exactly once after the accepted
 callback returns.
 
+The manifest's `0.8.32-port.1` value identifies this aspect contract. It is
+not a repository release or commit. The manifest remains inert unless a build
+selects a compatible consumer.
+
 This is a **Ring callback lifecycle**, not a socket-delivery lifecycle. The
 success callback means the adapter accepted and processed the response; known
 length response bytes may still be queued in jolt-tcp, and a peer can disconnect
@@ -85,9 +89,8 @@ The request map carries `:request-method`, `:uri`, `:query-string`, `:headers`
 
 ### Request bodies
 
-Ring specifies `:body` as an `InputStream`. jolt cannot provide one — its `proxy`
-is just `reify`, so `InputStream` cannot be subclassed, and jolt's io coercions
-reject a reified stream. `:body` is therefore a `jolt.http.body/RequestBody`:
+By default `:body` remains a `jolt.http.body/RequestBody`, preserving the
+existing streaming API:
 
 ```clojure
 (require '[jolt.http.body :as body])
@@ -102,15 +105,23 @@ reject a reified stream. `:body` is therefore a `jolt.http.body/RequestBody`:
 - `(body-bytes body)` — block for the whole body as one byte-array.
 - `(body-string body charset)` — block for the whole body, decoded.
 
+Current Jolt supports `InputStream` proxies. Pass `:input-stream-body? true` to
+`run-server` to expose request `:body` as an `InputStream` for Ring middleware,
+or call `(body/as-input-stream (:body request))` inside a handler. Read from one
+consumer at a time. Closing the stream early releases its bounded channel;
+the adapter still parses the request framing before reusing the connection.
+
 Bodies stream: chunks are handed over as they arrive, and a consumer that falls
 behind applies backpressure through TCP flow control rather than buffering
 without limit.
 
 ### Response bodies
 
-`String`, byte-array, `java.io.File`, a seq of strings, or `nil`. Strings, byte
-arrays and files are sent with a `Content-Length`; seqs and other types are
-chunked.
+`String`, byte-array, `java.io.File`, `java.io.InputStream`, a seq of strings,
+or `nil`. Strings, byte arrays and files are sent with a `Content-Length`;
+streams and seqs are chunked unless the handler supplies valid framing.
+The adapter closes an `InputStream` response body when copying finishes or
+fails.
 
 Extend `jolt.http.body/StreamableBody` (the `ring.core.protocols` analogue) to
 support your own type:
@@ -151,6 +162,7 @@ by an explicit `instance?` test internally.
 | `:control-queue-size`   | The max number of queued control events              | 32          |
 | `:error-handler`        | An async Ring handler called on uncaught exceptions  | 500 response|
 | `:error-logger`         | A function that takes an exception and logs it       | prints       |
+| `:input-stream-body?`   | Expose request bodies as `InputStream` values         | false       |
 | `:executor`             | Borrowed executor for handler calls                  | fixed pool  |
 | `:pool-size`            | Size of the default handler pool                     | 32          |
 | `:port`                 | The port number to listen on                         | 80          |
@@ -289,28 +301,23 @@ implementation-test boundaries.
 
 ## Differences from Capra
 
-- **Request bodies** are a `RequestBody` protocol value, not an `InputStream`
-  (see above). Response bodies use the `StreamableBody` protocol in place of
-  `ring.core.protocols`.
+- **Request bodies** default to a `RequestBody` protocol value. An opt-in
+  `InputStream` view is available (see above). Response bodies use the
+  `StreamableBody` protocol in place of `ring.core.protocols`.
 - **No Ring dependency** — there is no Ring on jolt, so the protocols are
   defined here.
-- **Buffers** are `teensyp.buffer/Buffer` rather than `java.nio.ByteBuffer`, and
-  charsets are name strings (`"UTF-8"`), not `Charset` objects.
-- **The response buffer is per connection**, not per thread: jolt has no usable
-  `ThreadLocal` constructor. jolt-tcp calls a connection's handler arities
-  serially, so it needs no locking.
+- **Buffers** retain `teensyp.buffer/Buffer` for the existing API, although
+  current Jolt has `java.nio.ByteBuffer`. Charset arguments in this API remain
+  name strings such as `"UTF-8"`.
+- **The response buffer is per connection.** This keeps ownership explicit
+  while connection handler calls are serialized.
 - **The `Date` header** is computed and cached locally for the current second,
   keeping HTTP serialization independent of the modeled time API.
-- **No `:direct-read-buffer?`** — jolt has no direct buffers.
-- **The default executor is an explicitly bounded pool.** Capra uses a
-  virtual-thread-per-task executor, but jolt has no M:N virtual threads. In
-  v0.4.15 the cached, virtual-thread, and work-stealing constructor shims all
-  map to a fixed 32-worker implementation, so none provides Capra's scaling
-  semantics. A separate high-concurrency native-I/O workload has ended in
-  Chez's `nonrecoverable invalid memory reference`, but that runtime safety case
-  still needs a minimal reproducer. This server therefore keeps configurable
-  bounded policy and queues excess requests; raise `:pool-size` deliberately
-  for blocking workloads.
+- **No `:direct-read-buffer?`** — the current TCP buffer API remains byte-array
+  backed.
+- **The default executor remains an explicitly bounded pool.** Current Jolt
+  supports virtual-thread-per-task executors, but this adapter retains the
+  existing handler admission bound and accepts a caller-supplied executor.
 
   This does not deadlock even though a handler may block waiting for one of its
   own writes: jolt-tcp runs write-completion callbacks on a separate executor,
@@ -330,8 +337,9 @@ implementation-test boundaries.
 ## Testing
 
 ```sh
-JOLT_PWD="$PWD" /path/to/casselc-jolt/bin/jolt -A:test -m hegel.install
-JOLT_PWD="$PWD" /path/to/casselc-jolt/bin/jolt -M:test
+JOLT_PWD="$PWD" jolt -A:test -e \
+  "(require 'hegel.install) (hegel.install/-main) (System/exit 0)"
+JOLT_PWD="$PWD" jolt -M:test
 ```
 
 Runs a framework-less acceptance suite plus three generative layers
@@ -345,13 +353,13 @@ instead of failing it.
 Run a subset by naming scenarios:
 
 ```sh
-JOLT_PWD="$PWD" /path/to/casselc-jolt/bin/jolt \
+JOLT_PWD="$PWD" jolt \
   -M:test "pipelining" "keep-alive"
 ```
 
-The suite requires Jolt 0.8 or newer. `deps.edn` pins jolt-tcp at
-`85f67fb76c4c6d392f5dd51821e458d446ebae01`, which transitively pins jolt-net
-at `5201c40a6da38bdda337e249476033a4aabf13dd`.
+The suite requires Jolt 0.8.32 or newer. `deps.edn` pins the fiber-aware
+jolt-tcp commit at `00f2d11d62b36fc4a66d1990b6109e1a24dc1e55`. The
+production dependency graph has no jolt-net dependency.
 
 Progress is also written to `/tmp/jolt-http-test-progress.log`; jolt block-buffers
 stdout when it is redirected, so on a hang that file is the only record of how

@@ -18,8 +18,8 @@
             [jolt.http.http-model :as model]
             [jolt.http.protocol :as protocol]
             [jolt.http.server :as http]
-            [jolt.net :as jnet]
             [teensyp.ffi-net :as net]
+            [teensyp.server :as tcp]
             ;; Loaded for their side effects on the run: the deftests below are
             ;; discovered by clojure.test/run-tests, the loopback properties by
             ;; run-properties!.
@@ -472,6 +472,9 @@
                    "/bytes"  {:status 200 :headers {} :body (utf8 "raw bytes")}
                    "/nil"    {:status 204 :headers {} :body nil}
                    "/seq"    {:status 200 :headers {} :body ["chunk1" "chunk2"]}
+                   "/stream" {:status 200 :headers {}
+                               :body (java.io.ByteArrayInputStream.
+                                      (utf8 "streamed bytes"))}
                    {:status 404 :headers {} :body "nf"}))
     (fn [p]
       (check "string body" "a string"  (body-of (request p (get-request "/string"))))
@@ -487,6 +490,12 @@
         (check "seq body chunked" "chunked" (header-of resp "Transfer-Encoding"))
         (check-pred "seq body content"
                     #(str/includes? % "chunk1") (body-of resp)))
+      (let [resp   (request p (get-request "/stream"))
+            parsed (model/read-response (model/->octets resp))]
+        (check "InputStream body uses chunked framing"
+               "chunked" (header-of resp "Transfer-Encoding"))
+        (check "InputStream response parses cleanly" nil (:error parsed))
+        (check "InputStream body content" "streamed bytes" (model/body-str parsed)))
       (check "404 status" 404 (status-of (request p (get-request "/missing")))))))
 
 (defn- test-guarded-offset-streamable-body []
@@ -532,6 +541,22 @@
       (let [raw (str "POST /x HTTP/1.1\r\nHost: localhost\r\n"
                      "Content-Length: 0\r\nConnection: close\r\n\r\n")]
         (check "empty body" "echo:" (body-of (request p raw)))))))
+
+(defn- test-input-stream-request-body []
+  (with-server {:input-stream-body? true
+                :stream-queue-size 1
+                :handler (fn [req]
+                           (let [in (:body req)]
+                             {:status 200 :headers {}
+                              :body (str (instance? java.io.InputStream in)
+                                         ":" (slurp in))}))}
+    (fn [p]
+      (let [raw (str "POST /x HTTP/1.1\r\nHost: localhost\r\n"
+                     "Content-Length: 11\r\nConnection: close\r\n\r\nhello world")]
+        (check "opt-in InputStream request body"
+               "true:hello world" (body-of (request p raw))))
+      (check "opt-in empty InputStream request body"
+             "true:" (body-of (request p (get-request "/")))))))
 
 (defn- test-large-request-body []
   (with-server (fn [req] {:status 200 :headers {}
@@ -1451,11 +1476,10 @@
         (when @(:running? srv) (http/stop-server srv))))))
 
 (defn- test-peer-reset-unblocks-streaming-response []
-  ;; Deterministically inject the transport outcome a real reset produces, but
-  ;; only after the client request is fully sent and the async handler is parked
-  ;; at a gate. This avoids timing a kernel RST while still exercising the whole
-  ;; jolt-http -> jolt-tcp failure path.
-  (let [native-write jnet/try-write-bytes!
+  ;; Inject a failed outcome at the TCP completion boundary after the request
+  ;; is sent. The transport's own tests cover socket write failures; this pins
+  ;; the HTTP sink and async callback path without timing a kernel RST.
+  (let [native-completion tcp/write-completion
         fail?        (atom false)
         started      (promise)
         release      (promise)
@@ -1472,11 +1496,13 @@
                          (catch :default e
                            (deliver observed e))))]
     (with-redefs
-      [jnet/try-write-bytes!
-       (fn [socket bs off len]
+      [tcp/write-completion
+       (fn [socket buffer]
          (if @fail?
-           (throw reset-ex)
-           (native-write socket bs off len)))]
+           (let [completion (promise)]
+             (deliver completion {:status :failed :exception reset-ex})
+             completion)
+           (native-completion socket buffer)))]
       (let [srv    (http/run-server handler :async? true :port 0
                                     :reuse-address? true
                                     :error-logger (fn [_])
@@ -1604,7 +1630,7 @@
     (check "server aspect manifest schema" 1 (:schema manifest))
     (check "server aspect manifest library"
            {:id 'casselc/jolt-http
-            :version "3ef772262308bbf6039412366ae80690cec348b0"}
+            :version "0.8.32-port.1"}
            (:library manifest))
     (check "server aspect selects the normalized Ring lifecycle owner"
            {:entry 'jolt.http.protocol/invoke-handler :arity 8}
@@ -1638,6 +1664,7 @@
    ["offset streamable body" test-guarded-offset-streamable-body]
    ["file body"            test-file-body]
    ["request body"         test-request-body]
+   ["InputStream request body" test-input-stream-request-body]
    ["large request body"   test-large-request-body]
    ["large response body"  test-large-response-body]
    ["keep-alive"           test-keep-alive]
