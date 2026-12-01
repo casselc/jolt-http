@@ -448,22 +448,26 @@
   (body/write-ascii buffer v)
   (body/write-crlf buffer))
 
-(defn- write-date-header [buffer]
+(defn- write-date-header [buffer date-value]
   (body/put! buffer date-header)
-  (body/write-ascii buffer (date/now))
+  (body/write-ascii buffer date-value)
   (body/write-crlf buffer))
 
-(defn- write-response-head [buffer {:keys [headers] :as response} lc-headers close?]
-  (write-status-line buffer response)
-  (when (and close? (not (lc-headers "connection")))
-    (body/put! buffer close-header))
-  (when-not (lc-headers "date")   (write-date-header buffer))
-  (when-not (lc-headers "server") (body/put! buffer server-header))
-  (doseq [kv headers]
-    (let [value (val kv)]
-      (if (vector? value)
-        (doseq [v value] (write-header buffer (key kv) v))
-        (write-header buffer (key kv) value)))))
+(defn- write-response-head
+  ([buffer response lc-headers close?]
+   (write-response-head buffer response lc-headers close?
+                        (when-not (lc-headers "date") (date/now))))
+  ([buffer {:keys [headers] :as response} lc-headers close? date-value]
+   (write-status-line buffer response)
+   (when (and close? (not (lc-headers "connection")))
+     (body/put! buffer close-header))
+   (when-not (lc-headers "date")   (write-date-header buffer date-value))
+   (when-not (lc-headers "server") (body/put! buffer server-header))
+   (doseq [kv headers]
+     (let [value (val kv)]
+       (if (vector? value)
+         (doseq [v value] (write-header buffer (key kv) v))
+         (write-header buffer (key kv) value))))))
 
 (defn- assoc-response-header! [headers name value]
   (assoc! headers
@@ -678,6 +682,92 @@
                  (assoc m k v)))
              {} (into {} headers)))
 
+;; A prepared response is an opaque snapshot for small, fixed Ring replies.
+;; Its byte arrays must stay private while TCP borrows them.
+
+(defn- prepared-wire-bytes [response headers ^bytes body-bytes date-value close?]
+  (let [buffer (buf/buffer 32768)]
+    (write-response-head buffer response headers close? date-value)
+    (when-not (headers "content-length")
+      (body/put! buffer length-header)
+      (body/write-ascii buffer (str (alength body-bytes)))
+      (body/write-crlf buffer))
+    (body/write-crlf buffer)
+    (let [head-length (buf/position buffer)
+          wire (byte-array (+ head-length (alength body-bytes)))]
+      (System/arraycopy ^bytes (:arr buffer) 0 wire 0 head-length)
+      (System/arraycopy body-bytes 0 wire head-length (alength body-bytes))
+      {:bytes wire :head-length head-length})))
+
+(defn- prepared-wires [response headers body-bytes date-value]
+  {:date date-value
+   :keep-alive (prepared-wire-bytes response headers body-bytes date-value false)
+   :close (prepared-wire-bytes response headers body-bytes date-value true)})
+
+(defprotocol ^:private PreparedAccess
+  (prepared-response-meta [prepared])
+  (prepared-headers [prepared])
+  (prepared-body-copy [prepared])
+  (queue-prepared! [prepared socket close? capacity]))
+
+(defn- make-prepared [response headers body-bytes cache]
+  ;; Reify closes over the storage without putting named arrays on a public
+  ;; deftype/record field. The only ordinary access is the private protocol.
+  (reify PreparedAccess
+    (prepared-response-meta [_] response)
+    (prepared-headers [_] headers)
+    (prepared-body-copy [_]
+      (java.util.Arrays/copyOf ^bytes body-bytes (alength ^bytes body-bytes)))
+    (queue-prepared! [_ socket close? capacity]
+      (let [date-value (when-not (headers "date") (date/now))
+            cached @cache
+            wires (if (= date-value (:date cached))
+                    cached
+                    (let [wires (prepared-wires response headers body-bytes date-value)]
+                      (reset! cache wires)
+                      wires))
+            wire (if close? (:close wires) (:keep-alive wires))]
+        (when (<= (alength ^bytes (:bytes wire)) capacity)
+          (tcp/write socket (buf/wrap (:bytes wire)))
+          true)))))
+
+(defn prepare-response
+  "Snapshot a small, fixed Ring response for repeated use. The returned value
+  can be returned from a handler in place of the Ring map. Status and headers
+  are validated once, and a String or byte-array body is copied/encoded once.
+  The Date-bearing wire forms are cached per second. Streaming, chunked,
+  bodiless statuses and mismatched Content-Length are refused at preparation."
+  [response]
+  (let [headers (into {} (map (fn [[k v]]
+                                [(str k) (if (vector? v) (mapv str v) (str v))]))
+                      (or (:headers response) {}))
+        [safe problems] (sanitize-response (assoc response :headers headers))
+        status (:status safe)
+        lc-headers (normalize-headers (:headers safe))
+        b (:body safe)
+        bytes (cond
+                (nil? b) (byte-array 0)
+                (string? b) (.getBytes ^String b ^String
+                                       (or (body/content-charset lc-headers) "UTF-8"))
+                (bytes? b) (java.util.Arrays/copyOf ^bytes b (alength ^bytes b))
+                :else nil)]
+    (when (or (seq problems)
+              (bodiless-status? status)
+              (lc-headers "transfer-encoding")
+              (nil? bytes)
+              (> (alength ^bytes bytes) 16384)
+              (and (lc-headers "content-length")
+                   (not= (long (body/content-length lc-headers))
+                         (long (alength ^bytes bytes)))))
+      (throw (IllegalArgumentException.
+              "Prepared response needs valid fixed framing and at most 16 KiB of body")))
+    (let [response (select-keys safe [:status :headers])
+          date-value (when-not (lc-headers "date") (date/now))
+          cache (atom (prepared-wires response lc-headers bytes date-value))]
+      ;; Eager rendering also rejects a head that exceeds the fixed 32 KiB
+      ;; preparation bound before the value reaches a live connection.
+      (make-prepared response lc-headers bytes cache))))
+
 (defn- ring-responder
   ([request socket handled done buffer read-buffer]
    (ring-responder request socket handled done buffer read-buffer nil
@@ -688,9 +778,12 @@
   ([request socket handled done buffer read-buffer error-logger handler-returned?]
    (fn respond [response async?]
      (when (compare-and-set! handled false true)
-       (let [trace      (-> request meta ::timing/trace)
+       (let [prepared   (when (satisfies? PreparedAccess response) response)
+             trace      (-> request meta ::timing/trace)
              _          (when trace (timing/mark-response! trace socket))
-             [response problems] (sanitize-response response)
+             [response problems] (if prepared
+                                   [(prepared-response-meta prepared) nil]
+                                   (sanitize-response response))
              _          (when (and problems error-logger)
                           (error-logger
                            (ex-info "Invalid HTTP response; refusing to serialize it"
@@ -702,7 +795,9 @@
                           suppress? (update :headers strip-framing-headers))
              headers    (:headers response)
              body       (:body response)
-             lc-headers (normalize-headers headers)
+             lc-headers (if prepared
+                          (prepared-headers prepared)
+                          (normalize-headers headers))
              close?     (connection-close? (:headers request))
              head?      (= :head (:request-method request))
              finish     #(do (when trace
@@ -762,17 +857,22 @@
                              ;; handler always runs outside the parser worker.
                              (when (or (nil? read-buffer) @handler-returned?)
                                (tcp/resume-reads socket)))]
-         (buf/clear buffer)
-         (write-response-head buffer response lc-headers close?)
-         (cond
-           ;; 1xx / 204 — no body and no framing headers at all.
-           suppress?
-           (write-no-content-response buffer socket finish)
-           ;; HEAD and 304 — the header block a GET would produce, no body.
-           (or head? (bodiless-status? status))
-           (write-head-response body response lc-headers buffer socket async? finish)
-           :else
-           (write-response-body body response lc-headers buffer socket async? finish)))))))
+         (if (and prepared (not head?)
+                  (queue-prepared! prepared socket close? (buf/capacity buffer)))
+           (finish)
+           (let [body (if prepared (prepared-body-copy prepared) body)]
+             (do
+               (buf/clear buffer)
+               (write-response-head buffer response lc-headers close?)
+               (cond
+                 ;; 1xx / 204 — no body and no framing headers at all.
+                 suppress?
+                 (write-no-content-response buffer socket finish)
+                 ;; HEAD and 304 — the header block a GET would produce, no body.
+                 (or head? (bodiless-status? status))
+                 (write-head-response body response lc-headers buffer socket async? finish)
+                 :else
+                 (write-response-body body response lc-headers buffer socket async? finish))))))))))
 
 (defn- ring-raiser [request respond {:keys [error-handler error-logger]}]
   (fn [exception]

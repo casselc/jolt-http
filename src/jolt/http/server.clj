@@ -41,6 +41,13 @@
 (defn- default-error-logger [exception]
   (binding [*out* *err*] (prn exception)))
 
+(defn prepare-response
+  "Prevalidate and snapshot a fixed String or byte-array Ring response for
+  repeated use. Return this opaque value from a handler instead of its map.
+  See `jolt.http.protocol/prepare-response` for supported framing and bounds."
+  [response]
+  (protocol/prepare-response response))
+
 (def ^:private default-options
   {:error-handler        default-error-handler
    :error-logger         default-error-logger

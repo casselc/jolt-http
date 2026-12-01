@@ -469,6 +469,88 @@
         (check "basic server header" "jolt-http" (header-of resp "Server"))
         (check-pred "date header present" some? (header-of resp "Date"))))))
 
+(defn- test-prepared-response []
+  (let [source (utf8 "Hello, World!")
+        prepared (http/prepare-response
+                  {:status 200 :headers {"Content-Type" "text/plain"}
+                   :body source})]
+    (aset source 0 (byte (int \X)))
+    (check "prepared response is opaque" false (map? prepared))
+    (check "prepared backing bytes have no named public field" :inaccessible
+           (try (.-body-bytes prepared)
+                (catch :default _ :inaccessible)))
+    (with-server (constantly prepared)
+      (fn [p]
+        (let [resp (request p (get-request "/plaintext"))]
+          (check "prepared status" 200 (status-of resp))
+          (check "prepared snapshots caller byte array" "Hello, World!"
+                 (body-of resp))
+          (check "prepared content length" "13"
+                 (header-of resp "Content-Length"))
+          (check "prepared response connection close" "close"
+                 (header-of resp "Connection"))
+          (check "prepared server header" "jolt-http"
+                 (header-of resp "Server")))
+        (let [resp (request p
+                            "HEAD /plaintext HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")]
+          (check "prepared HEAD content length" "13"
+                 (header-of resp "Content-Length"))
+          (check "prepared HEAD body absent" "" (body-of resp)))
+        (let [fd (net/connect-loopback p)]
+          (try
+            (net/client-send-all
+             fd (utf8 (str "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                           "GET /b HTTP/1.1\r\nHost: localhost\r\n"
+                           "Connection: close\r\n\r\n")))
+            (let [resp (recv-until-eof fd)]
+              (check "prepared pipeline keeps both responses"
+                     2 (count (re-seq #"HTTP/1\.1 200" resp)))
+              (check "prepared pipeline keeps both bodies"
+                     2 (count (re-seq #"Hello, World!" resp))))
+            (finally (net/close! fd))))
+        (with-redefs [date/now (constantly "Sun, 01 Jan 2034 00:00:00 GMT")]
+          (check "prepared date cache first value"
+                 "Sun, 01 Jan 2034 00:00:00 GMT"
+                 (header-of (request p (get-request "/")) "Date")))
+        (with-redefs [date/now (constantly "Sun, 01 Jan 2034 00:00:01 GMT")]
+          (check "prepared date cache rollover"
+                 "Sun, 01 Jan 2034 00:00:01 GMT"
+                 (header-of (request p (get-request "/")) "Date"))))))
+  (let [prepared (http/prepare-response
+                  {:headers {"Content-Type" "text/plain; charset=UTF-8"
+                             "Content-Length" "2"}
+                   :body "é"})]
+    (with-server (constantly prepared)
+      (fn [p]
+        (let [resp (request p (get-request "/unicode"))]
+          (check "prepared UTF-8 body" "é" (body-of resp))
+          (check "prepared explicit length" "2"
+                 (header-of resp "Content-Length"))))))
+  (let [json (http/prepare-response
+              {:status 200 :headers {"Content-Type" "application/json"}
+               :body "{\"message\":\"Hello, World!\"}"})]
+    (with-server (constantly json)
+      (fn [p]
+        (let [resp (request p (get-request "/json"))]
+          (check "prepared JSON body" "{\"message\":\"Hello, World!\"}"
+                 (body-of resp))
+          (check "prepared JSON content type" "application/json"
+                 (header-of resp "Content-Type"))))))
+  (doseq [[label response]
+          [["prepared refuses unsafe header"
+            {:status 200 :headers {"X-Test" "safe\r\nInjected: bad"} :body "ok"}]
+           ["prepared refuses invalid status"
+            {:status 0 :headers {} :body "ok"}]
+           ["prepared refuses mismatched length"
+            {:status 200 :headers {"Content-Length" "9"} :body "ok"}]
+           ["prepared refuses chunked body"
+            {:status 200 :headers {"Transfer-Encoding" "chunked"} :body "ok"}]
+           ["prepared refuses 304"
+            {:status 304 :headers {} :body "ok"}]]]
+    (check label true
+           (try (http/prepare-response response) false
+                (catch IllegalArgumentException _ true)))))
+
 (defn- test-request-map []
   (with-server request-info-handler
     (fn [p]
@@ -1852,6 +1934,7 @@
    ["date formatting"      test-date-formatting]
    ["charset parsing"      test-charset-parsing]
    ["basic response"       test-basic]
+   ["prepared response"    test-prepared-response]
    ["request timing"       test-request-timing]
    ["request map"          test-request-map]
    ["request methods"      test-methods]

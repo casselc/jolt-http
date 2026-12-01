@@ -35,6 +35,31 @@ for both humans and automation.
 (http/stop-server server)
 ```
 
+For a small, fixed plaintext or JSON reply sent repeatedly, an opt-in prepared
+response snapshots and validates the Ring map once:
+
+```clojure
+(def plaintext
+  (http/prepare-response
+    {:status 200
+     :headers {"Content-Type" "text/plain; charset=UTF-8"}
+     :body "Hello, World!"}))
+
+(defn handler [_request] plaintext)
+```
+
+The prepared value is opaque and meant for a terminal handler. Middleware that
+needs to inspect or change the response should use ordinary Ring maps. This
+path accepts a fixed String, byte array, or empty body up to 16 KiB; it rejects
+streaming, chunked, bodiless statuses, unsafe headers, and mismatched explicit
+Content-Length. It snapshots mutable byte arrays and caches complete wire
+bytes for the current Date value, with separate keep-alive and close forms.
+HEAD requests use the ordinary serializer. The cached bytes remain private
+while jolt-tcp writes them. Response validation occurs at preparation time,
+so a build-selected response aspect that expects a `sanitize-response` call
+per request should use ordinary Ring maps until that aspect contract includes
+prepared responses.
+
 Options can be supplied as variadic arguments or as a map. The server also works
 with `with-open`.
 
