@@ -10,8 +10,8 @@
   differs from Capra is jolt-specific and confined to a few places:
 
   - `java.nio.ByteBuffer` becomes `teensyp.buffer`.
-  - The response buffer is allocated **per connection**. jolt-tcp calls a
-    connection's handler arities serially, so it needs no locking.
+  - The connection owns a response buffer while its handler can write to it.
+    TCP receives snapshots, so an idle buffer can be pooled after close.
   - Request bodies are channel-backed `RequestBody` values by default, with
     an optional InputStream view. The parser pushes bounded chunks onto the
     channel while the handler consumes them."
@@ -787,15 +787,16 @@
              {} (into {} headers)))
 
 (defn- ring-responder
-  ([request socket handled done buffer read-buffer]
-   (ring-responder request socket handled done buffer read-buffer nil
+  ([request socket handled done lease read-buffer error-logger]
+   (ring-responder request socket handled done lease read-buffer error-logger
                    (volatile! true)))
-  ([request socket handled done buffer read-buffer error-logger]
-   (ring-responder request socket handled done buffer read-buffer error-logger
-                   (volatile! true)))
-  ([request socket handled done buffer read-buffer error-logger handler-returned?]
+  ([request socket handled done {:keys [buffer owner]} read-buffer error-logger handler-returned?]
    (fn respond [response async?]
      (when (compare-and-set! handled false true)
+       ;; A delayed async responder can get here after the connection closed.
+       ;; It must not touch a buffer another connection may already own.
+       (when-not (compare-and-set! owner :idle :writing)
+         (throw (ex-info "Socket closed" {:err :teensyp.server/socket-closed})))
        (let [trace      (-> request meta ::timing/trace)
              _          (when trace (timing/mark-response! trace socket))
              [response problems] (sanitize-response response)
@@ -818,6 +819,9 @@
              head?      (= :head (:request-method request))
              finish     #(do (when trace
                                (timing/queued! trace socket request status))
+                             ;; The final snapshot has been handed to TCP.
+                             ;; Release before publishing done or closing.
+                             (compare-and-set! owner :writing :idle)
                              (if (or close?
                                      (connection-close? lc-headers)
                                        ;; The peer half-closed *and* nothing is
@@ -919,11 +923,11 @@
   "Run the Ring handler. `handled` is the response slot: whoever claims it first
   writes the response, so a body-framing error detected by the parser can lock
   the handler out rather than interleaving two responses on one connection."
-  ([ring-handler request socket done buffer read-buffer opts]
-   (invoke-handler ring-handler request socket done buffer read-buffer opts (atom false)))
-  ([ring-handler request socket done buffer read-buffer opts handled]
+  ([ring-handler request socket done lease read-buffer opts]
+   (invoke-handler ring-handler request socket done lease read-buffer opts (atom false)))
+  ([ring-handler request socket done lease read-buffer opts handled]
    (let [handler-returned? (volatile! false)
-         respond (ring-responder request socket handled done buffer read-buffer
+         respond (ring-responder request socket handled done lease read-buffer
                                  (:error-logger opts) handler-returned?)
          raise   (ring-raiser request respond opts)]
      (try
@@ -939,16 +943,16 @@
 
 (defn- run-simple-handler [ring-handler state socket read-buffer opts]
   (let [conn    (::conn state)
-        buffer  (:response-buffer conn)
+        lease   (:response-lease conn)
         done    (volatile! false)
         request (assoc (->ring-request state) :body
                        (request-body-for-handler (body/empty-request-body) opts))]
-    (invoke-handler ring-handler request socket done buffer read-buffer opts)
+    (invoke-handler ring-handler request socket done lease read-buffer opts)
     {::step :buffer, ::done done, ::conn conn}))
 
 (defn- run-streaming-handler [ring-handler state socket read-buffer opts]
   (let [conn      (::conn state)
-        buffer    (:response-buffer conn)
+        lease     (:response-lease conn)
         done      (volatile! false)
         handled   (atom false)
         {:keys [ch body]} (body/request-body (:stream-queue-size opts))
@@ -961,7 +965,7 @@
                 ;; No read-buffer for the streaming path: `finish` runs on
                 ;; this task while the reader may still fill the read buffer.
                 ;; The close decision is left to buffer-reads.
-                (invoke-handler ring-handler request socket done buffer nil opts
+                (invoke-handler ring-handler request socket done lease nil opts
                                 handled))]
       (if (= :fiber (:handler-dispatch opts))
         (tcp/dispatch-handler! socket run)
@@ -1307,8 +1311,8 @@
         ;; already have replied; writing a second response would both corrupt
         ;; the connection and reuse the response buffer underneath the first.
         handled (or handled (atom false))
-        buffer  (:response-buffer conn)
-        respond (ring-responder (or request {}) socket handled done buffer nil
+        lease   (:response-lease conn)
+        respond (ring-responder (or request {}) socket handled done lease nil
                                 (:error-logger opts))
         handler (err/error-handlers error)]
     (respond (handler (or request {})) false)
@@ -1332,68 +1336,101 @@
             (= :teensyp.server/socket-closed (:err data))
             (recur (ex-cause exception)))))))
 
+(defn- take-response-buffer! [pool size]
+  (loop []
+    (let [idle @pool]
+      (if (empty? idle)
+        (buf/buffer size)
+        (if (compare-and-set! pool idle (pop idle))
+          (peek idle)
+          (recur))))))
+
+(defn- retire-response-buffer! [pool idle-limit {:keys [buffer owner]}]
+  ;; If a writer still holds the buffer, it may complete after socket close.
+  ;; Retire without recycling that buffer. A later finish cannot resurrect it.
+  (loop []
+    (let [status @owner]
+      (when-not (= :retired status)
+        (if (compare-and-set! owner status :retired)
+          (when (= :idle status)
+            (swap! pool (fn [idle]
+                          (if (< (count idle) idle-limit)
+                            (conj idle buffer)
+                            idle))))
+          (recur))))))
+
 (defn tcp-handler
   "Create a jolt-tcp (teensyp) handler from a Ring handler."
   [handler {:keys [error-logger response-buffer-size port server-name remote-addr
                    max-header-bytes max-header-count timing-recorder]
             max-buf-size :read-buffer-size
             :as opts}]
-  (fn
-    ([socket]
-     (let [{local  :local-address
-            remote :remote-address} (tcp/socket-info socket)]
-       (init-request
-        (cond-> {:response-buffer (buf/buffer response-buffer-size)
-         :seen-request?   (volatile! false)
-         :base-request    {:scheme      :http
-                           ;; getsockname is authoritative for an ephemeral
-                           ;; bind. The configured value remains the fallback
-                           ;; for in-process Socket fakes and older adapters.
-                           :server-port (or (:port local) port)
-                           :server-name (or server-name
-                                            (:host local)
-                                            "127.0.0.1")
-                           :remote-addr (or remote-addr
-                                            (:host remote)
-                                            "127.0.0.1")}}
-          timing-recorder (assoc :timing-recorder timing-recorder
-                                 :timing-slot (volatile! nil))))))
-    ([state socket buffer]
-     ;; Captured once, before stepping: an error step yields a plain map that
-     ;; carries no ::conn, and reading it back off a spent transient would fail.
-     ;; The connection's response buffer is needed to write the error response.
-     (let [conn (::conn state)
-           step (::step state)
-           window (when (and conn @(:seen-request? conn)
-                             (or (= step :start-line)
-                                 (= step :headers)
-                                 (and (= step :buffer) @(::done state))))
-                    (decoded-head-window buffer))]
-       (loop [state state]
-         (if-some [new-state
-                   (case (::step state)
-                     :start-line (read-start-line state socket buffer max-buf-size window)
-                     :headers    (read-header state socket buffer max-buf-size
-                                              max-header-bytes max-header-count window)
-                     :handler    (run-ring-handler handler state socket buffer opts)
-                     :body       (read-body state socket buffer)
-                     :buffer     (buffer-reads state socket buffer)
-                     :error      (write-error-response state socket conn opts)
-                     ;; :done — the connection has been answered and closed;
-                     ;; ignore anything still arriving on it.
-                     nil)]
-           (recur new-state)
-           state))))
-    ([state exception]
-     (when (and exception (not (peer-disconnect? exception)))
-       (error-logger exception))
-     ;; A connection closing mid-body must unblock a handler waiting on the body.
-     ;; The read arity uses transients. If it throws after persistent! has consumed
-     ;; the current state but before returning its replacement, jolt-tcp passes
-     ;; that last state here; reading it normally would throw "transient used
-     ;; after persistent!" and mask the original exception. A spent state cannot
-     ;; contain a live :body step that was successfully installed, so there is no
-     ;; channel to release in that case.
-     (when-some [ch (try (::chan state) (catch :default _ nil))]
-       (a/close! ch))
-     nil)))
+  (let [pool (atom [])
+        ;; The limit bounds retained idle bytes even with custom buffer sizes.
+        idle-limit (when (some? response-buffer-size)
+                     (min 64 (quot 2097152 (max 1 response-buffer-size))))]
+    (fn
+     ([socket]
+      (let [{local  :local-address
+             remote :remote-address} (tcp/socket-info socket)]
+        (init-request
+         (cond-> {:response-lease {:buffer (take-response-buffer! pool response-buffer-size)
+                                  :owner (atom :idle)}
+          :seen-request?   (volatile! false)
+          :base-request    {:scheme      :http
+                            ;; getsockname is authoritative for an ephemeral
+                            ;; bind. The configured value remains the fallback
+                            ;; for in-process Socket fakes and older adapters.
+                            :server-port (or (:port local) port)
+                            :server-name (or server-name
+                                             (:host local)
+                                             "127.0.0.1")
+                            :remote-addr (or remote-addr
+                                             (:host remote)
+                                             "127.0.0.1")}}
+           timing-recorder (assoc :timing-recorder timing-recorder
+                                  :timing-slot (volatile! nil))))))
+     ([state socket buffer]
+      ;; Captured once, before stepping: an error step yields a plain map that
+      ;; carries no ::conn, and reading it back off a spent transient would fail.
+      ;; The connection's response buffer is needed to write the error response.
+      (let [conn (::conn state)
+            step (::step state)
+            window (when (and conn @(:seen-request? conn)
+                              (or (= step :start-line)
+                                  (= step :headers)
+                                  (and (= step :buffer) @(::done state))))
+                     (decoded-head-window buffer))]
+        (loop [state state]
+          (if-some [new-state
+                    (case (::step state)
+                      :start-line (read-start-line state socket buffer max-buf-size window)
+                      :headers    (read-header state socket buffer max-buf-size
+                                               max-header-bytes max-header-count window)
+                      :handler    (run-ring-handler handler state socket buffer opts)
+                      :body       (read-body state socket buffer)
+                      :buffer     (buffer-reads state socket buffer)
+                      :error      (write-error-response state socket conn opts)
+                      ;; :done — the connection has been answered and closed;
+                      ;; ignore anything still arriving on it.
+                      nil)]
+            (recur new-state)
+            state))))
+     ([state exception]
+      (when (and exception (not (peer-disconnect? exception)))
+        (error-logger exception))
+      ;; A connection closing mid-body must unblock a handler waiting on the body.
+      ;; The read arity uses transients. If it throws after persistent! has consumed
+      ;; the current state but before returning its replacement, jolt-tcp passes
+      ;; that last state here; reading it normally would throw "transient used
+      ;; after persistent!" and mask the original exception. A spent state cannot
+      ;; contain a live :body step that was successfully installed, so there is no
+      ;; channel to release in that case.
+      (when-some [ch (try (::chan state) (catch :default _ nil))]
+        (a/close! ch))
+      ;; A spent or terminal parser state may have lost the connection. Its
+      ;; buffer can be collected as before. Only an identifiable lease is pooled.
+      (when-some [lease (try (:response-lease (::conn state))
+                             (catch :default _ nil))]
+        (retire-response-buffer! pool idle-limit lease))
+      nil))))
