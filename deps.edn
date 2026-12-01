@@ -15,7 +15,7 @@
 
  :deps {io.github.casselc/jolt-tcp
         {:git/url "https://github.com/casselc/jolt-tcp.git"
-         :git/sha "668cae3388fddfb0e04fe23a7b8c29077e1629eb"}}
+         :git/sha "203be56ee881879e283e07e62b4d513c5dac9b58"}}
 
  ;; jolt-hegel is test-time only (property/stateful generation via libhegel), so
  ;; it lives in :extra-deps rather than :deps. Pin to TraceStore's reviewed
