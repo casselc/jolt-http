@@ -445,17 +445,20 @@
   (body/write-ascii buffer (date/now))
   (body/write-crlf buffer))
 
-(defn- write-response-head [buffer {:keys [headers] :as response} lc-headers close?]
+(defn- write-response-head
+  [buffer {:keys [headers] :as response} lc-headers close? encoded-fields]
   (write-status-line buffer response)
   (when (and close? (not (lc-headers "connection")))
     (body/put! buffer close-header))
   (when-not (lc-headers "date")   (write-date-header buffer))
   (when-not (lc-headers "server") (body/put! buffer server-header))
-  (doseq [kv headers]
-    (let [value (val kv)]
-      (if (vector? value)
-        (doseq [v value] (write-header buffer (key kv) v))
-        (write-header buffer (key kv) value)))))
+  (if encoded-fields
+    (body/put! buffer encoded-fields)
+    (doseq [kv headers]
+      (let [value (val kv)]
+        (if (vector? value)
+          (doseq [v value] (write-header buffer (key kv) v))
+          (write-header buffer (key kv) value))))))
 
 (defn- assoc-response-header! [headers name value]
   (assoc! headers
@@ -464,6 +467,69 @@
 
 (defn- normalize-headers [headers]
   (persistent! (reduce-kv assoc-response-header! (transient {}) headers)))
+
+(defn- immutable-header-map?
+  "Only cache maps whose structure and rendered values cannot change while
+  their identity stays the same. Java maps and mutable value objects fall back
+  to the normal validation and writer on every response."
+  [headers]
+  (and (instance? clojure.lang.IPersistentMap headers)
+       (every? (fn [[k v]]
+                 (and (or (string? k) (keyword? k))
+                      (or (string? v)
+                          (and (vector? v) (every? string? v)))))
+               headers)))
+
+(defn- identity-entry [entries source key]
+  (some (fn [entry]
+          (when (identical? source (get entry key)) entry))
+        entries))
+
+(def ^:private valid-header-analysis-cache (atom []))
+(def ^:private encoded-header-fields-cache (atom []))
+
+(defn- remember-header-analysis! [entry]
+  (swap! valid-header-analysis-cache
+         (fn [entries] (into [entry] (take 7 entries)))))
+
+(defn- header-field-chars [headers]
+  ;; UTF-16 character length is an upper bound for US-ASCII's encoded byte
+  ;; length, including replacement for non-ASCII code points. Bound work and
+  ;; retained cache bytes before constructing a combined header String.
+  (reduce-kv
+   (fn [n k v]
+     (let [name-length (count (str k))
+           field-length (fn [value] (+ name-length 4 (count value)))
+           n (+ n (if (vector? v)
+                    (reduce + (map field-length v))
+                    (field-length v)))]
+       (if (> n 4096) (reduced n) n)))
+   0 headers))
+
+(defn- cacheable-header-map? [headers]
+  (and (immutable-header-map? headers)
+       (<= (header-field-chars headers) 4096)))
+
+(defn- encoded-header-fields [headers]
+  ;; This key is the *sanitized/post-aspect* header map, not the source map
+  ;; used by valid-header-analysis-cache. A response aspect that replaces
+  ;; headers therefore misses safely and gets its own wire representation.
+  ;; Only vetted immutable maps enter this cache, so an identity hit needs no
+  ;; repeat eligibility scan.
+  (or (identity-entry @encoded-header-fields-cache headers :canonical)
+      (when (cacheable-header-map? headers)
+        (let [lines (mapcat (fn [[k v]]
+                              (if (vector? v)
+                                (map #(str k ": " % "\r\n") v)
+                                [(str k ": " v "\r\n")]))
+                            headers)
+              bytes (body/ascii-bytes (apply str lines))
+              entry {:canonical headers
+                     :normalized (normalize-headers headers)
+                     :bytes bytes}]
+          (swap! encoded-header-fields-cache
+                 (fn [entries] (into [entry] (take 7 entries))))
+          entry))))
 
 (def ^:private re-close-connection #"(?i)(^| *,)close( *,|$)")
 
@@ -612,6 +678,35 @@
 
 ;; --- Ring handler plumbing -------------------------------------------------
 
+(defn- analyze-response-headers [source]
+  ;; Hits are safe without rechecking types: only bounded immutable source
+  ;; maps are ever stored. Mutable Java maps can never enter the cache.
+  (or (identity-entry @valid-header-analysis-cache source :source)
+      (let [headers (into {} (or source {}))
+            unsafe (invalid-response-headers headers)
+            cl (content-length-state headers)
+            te (transfer-encoding-state headers)
+            valid? (and (nil? unsafe)
+                        (not= :invalid (:kind cl))
+                        (not= :invalid (:kind te)))
+            canonical (when valid?
+                        (let [headers (-> headers
+                                          (remove-response-header "content-length")
+                                          (remove-response-header "transfer-encoding"))]
+                          (cond
+                            (= :chunked (:kind te))
+                            (assoc headers "Transfer-Encoding" "chunked")
+
+                            (= :valid (:kind cl))
+                            (assoc headers "Content-Length" (:value cl))
+
+                            :else headers)))
+            entry {:source source :unsafe unsafe :cl cl :te te
+                   :canonical canonical}]
+        (when (and valid? (cacheable-header-map? source))
+          (remember-header-analysis! entry))
+        entry)))
+
 (defn- ^{:jolt.aspects/id :http/server-sanitized-response
          :jolt.aspects/role :http/server-response}
   sanitize-response
@@ -629,10 +724,8 @@
         ;; explicitly supplied nil/false status is metadata, and must fail the
         ;; same three-digit-integer check as any other invalid value.
         status   (if (contains? response :status) (:status response) 200)
-        headers  (into {} (or (:headers response) {}))
-        unsafe   (invalid-response-headers headers)
-        cl       (content-length-state headers)
-        te       (transfer-encoding-state headers)
+        {:keys [unsafe cl te canonical]}
+        (analyze-response-headers (:headers response))
         problems (cond-> []
                    (not (valid-status? status))
                    (conj {:kind :invalid-status, :value status})
@@ -644,20 +737,7 @@
                    (conj {:kind :invalid-transfer-encoding, :values (:values te)}))]
     (if (seq problems)
       [internal-error-response problems]
-      (let [headers (-> headers
-                        (remove-response-header "content-length")
-                        (remove-response-header "transfer-encoding"))
-            ;; Transfer-Encoding determines response framing and therefore
-            ;; suppresses Content-Length when both were supplied.
-            headers (cond
-                      (= :chunked (:kind te))
-                      (assoc headers "Transfer-Encoding" "chunked")
-
-                      (= :valid (:kind cl))
-                      (assoc headers "Content-Length" (:value cl))
-
-                      :else headers)]
-        [(assoc response :status status :headers headers) nil]))))
+      [(assoc response :status status :headers canonical) nil])))
 
 (defn- strip-framing-headers
   "Drop any Content-Length/Transfer-Encoding a handler supplied, for statuses
@@ -694,7 +774,10 @@
                           suppress? (update :headers strip-framing-headers))
              headers    (:headers response)
              body       (:body response)
-             lc-headers (normalize-headers headers)
+             encoded-fields (encoded-header-fields headers)
+             lc-headers (if encoded-fields
+                          (:normalized encoded-fields)
+                          (normalize-headers headers))
              close?     (connection-close? (:headers request))
              head?      (= :head (:request-method request))
              finish     #(do (when trace
@@ -755,7 +838,8 @@
                              (when (or (nil? read-buffer) @handler-returned?)
                                (tcp/resume-reads socket)))]
          (buf/clear buffer)
-         (write-response-head buffer response lc-headers close?)
+         (write-response-head buffer response lc-headers close?
+                              (:bytes encoded-fields))
          (cond
            ;; 1xx / 204 — no body and no framing headers at all.
            suppress?
