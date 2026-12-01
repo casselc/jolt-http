@@ -31,7 +31,7 @@ jobs:
             asset: jolt-v0.8.32-x86_64-linux.tar.gz
             sha256: 947c850f1b8ba3a6b15da8f9584f411729107f30c190738193897289d22bca21
           - name: macOS arm64
-            runner: macos-14
+            runner: macos-26
             asset: jolt-v0.8.32-aarch64-macos.tar.gz
             sha256: 97cc4227b6fe2b61a6f6fb0bb3e39d75baf0d2473f411ead00d87d9244cd09e5
     steps:
