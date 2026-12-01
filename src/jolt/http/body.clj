@@ -51,12 +51,28 @@
   (buf/put-bytes! b bs 0 (alength bs)))
 
 (defn put-byte! [b n]
-  (let [a (byte-array 1)]
-    (aset a 0 (byte n))
-    (buf/put-bytes! b a 0 1)))
+  ;; Response status lines and headers use this for every colon and space.
+  ;; Write directly into the Buffer instead of allocating a one-byte array.
+  (let [pos (buf/position b)]
+    (aset ^bytes (:arr b) (int pos) (byte n))
+    (buf/set-position! b (inc pos))))
 
 (defn write-ascii [b s]
-  (put! b (ascii-bytes (str s))))
+  ;; Header names, framing and dates are ASCII on the normal path. Avoid an
+  ;; intermediate byte-array for each fragment, but keep US-ASCII's replacement
+  ;; behavior for a non-ASCII value supplied by a handler.
+  (let [^String s (str s)
+        n (.length s)
+        ^bytes arr (:arr b)
+        pos (buf/position b)]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (int (.charAt s i))]
+          (if (< c 128)
+            (do (aset arr (int (+ pos i)) (byte c))
+                (recur (inc i)))
+            (put! b (ascii-bytes s))))
+        (buf/set-position! b (+ pos n))))))
 
 (defn write-crlf [b]
   (put! b crlf))

@@ -31,6 +31,26 @@
 (def ^:private opts
   {:test-cases 200 :database "" :verbosity :quiet})
 
+(deftest header-buffer-writes-preserve-ascii-encoding
+  ;; These helpers run for every response header. Verify their direct writes at
+  ;; a nonzero offset and keep the old US-ASCII replacement behavior for values
+  ;; containing characters outside the wire encoding.
+  (doseq [s ["" "Content-Type" "Content-Length: 13" "xéy" "€"]]
+    (let [b (buf/buffer 128)]
+      (body/put! b (body/ascii-bytes "@"))
+      (body/write-ascii b s)
+      (buf/flip b)
+      (is (= (vec (body/ascii-bytes (str "@" s)))
+             (vec (buf/get-bytes! b (buf/remaining b))))
+          (str "US-ASCII wire bytes for " (pr-str s)))))
+  (doseq [n [0 32 58 127]]
+    (let [b (buf/buffer 8)]
+      (body/put! b (body/ascii-bytes "@"))
+      (body/put-byte! b n)
+      (buf/flip b)
+      (is (= [64 n] (mapv #(bit-and 255 %) (buf/get-bytes! b (buf/remaining b))))
+          (str "single byte at nonzero offset: " n)))))
+
 ;; --- date ------------------------------------------------------------------
 
 ;; Howard Hinnant's days_from_civil — the *forward* direction. jolt.http.date

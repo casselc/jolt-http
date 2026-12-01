@@ -1,0 +1,3 @@
+{:paths ["src"]
+ :deps {dev.weavejester/capra {:mvn/version "0.1.4"}}
+ :aliases {:run {:main-opts ["-m" "bench.server"]}}}
