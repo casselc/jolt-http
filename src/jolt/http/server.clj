@@ -16,6 +16,7 @@
   starts non-daemon threads. A `-main` that runs a server will not exit on its
   own — end it with `(System/exit 0)`."
   (:require [jolt.http.protocol :as protocol]
+            [jolt.http.timing :as timing]
             [teensyp.server :as tcp]))
 
 (defn- async-handler [handler]
@@ -83,6 +84,11 @@
   - `:port` - the port number to listen on (defaults to 80)
   - `:read-buffer-size` - the size of the buffer to use when reading from the
     socket, which bounds one request line or header field (defaults to 8K)
+  - `:request-timing` - optional bounded slow-request recorder configuration:
+    `{:threshold-ms 10 :sample-every 100 :queue-size 256 :reporter (fn [event])}`.
+    A selected request records parse, handler, response, enqueue and write
+    callback milestones. The reporter runs off the request path. No recording
+    or timing thread is created when the option is absent.
   - `:max-header-bytes` - maximum aggregate request header-section bytes,
     including CRLF delimiters (defaults to 64K)
   - `:max-header-count` - maximum request header field count (defaults to 100)
@@ -107,6 +113,10 @@
   (let [options  (merge default-options supplied-options)
         fiber?   (= :fiber (:handler-dispatch options))
         owns-executor? (and (not fiber?) (nil? (:executor supplied-options)))
+        ;; Validate timing configuration before allocating the handler pool, so
+        ;; an invalid option cannot leave that pool running behind a failed start.
+        recorder (when-let [config (:request-timing options)]
+                   (timing/start! config))
         ;; The default mode keeps a configurable bounded handler executor.
         ;; Fiber mode lets jolt-tcp own the dedicated handler carrier pool.
         ;;
@@ -114,20 +124,35 @@
         ;; alternate pool was avoiding: jolt-tcp runs write-completion callbacks on
         ;; a separate executor, so a handler blocked on its own write is always
         ;; released, however small this pool is. Excess requests queue instead.
-        executor (when-not fiber?
-                   (or (:executor options)
-                       (java.util.concurrent.Executors/newFixedThreadPool
-                        (:pool-size options))))
+        executor (try
+                   (when-not fiber?
+                     (or (:executor options)
+                         (java.util.concurrent.Executors/newFixedThreadPool
+                          (:pool-size options))))
+                   (catch :default e
+                     (when recorder (timing/stop! recorder))
+                     (throw e)))
         ;; TCP cannot infer that an executor passed by this adapter is owned by
-        ;; the adapter. Transfer ownership explicitly for the pool we create.
+        ;; the adapter. Transfer ownership explicitly for the pool we create,
+        ;; while preserving TCP's borrowed-by-default rule for a user pool.
         options  (cond-> options
                    (not fiber?) (assoc :executor executor)
+                   recorder (assoc :timing-recorder recorder)
                    owns-executor? (assoc :shutdown-executor? true))
         handler  (if (:async? options)
                    (async-handler handler)
                    (sync-handler handler))]
-    (tcp/run-server
-     (assoc options :handler (protocol/tcp-handler handler options)))))
+    (try
+      (let [server (tcp/run-server
+                    (assoc options :handler (protocol/tcp-handler handler options)))]
+        (if recorder
+          (let [stop #(try (tcp/stop-server server)
+                           (finally (timing/stop! recorder)))]
+            (assoc server :timing-recorder recorder :stop stop :close stop))
+          server))
+      (catch :default e
+        (when recorder (timing/stop! recorder))
+        (throw e)))))
 
 (defn stop-server
   "Stop a server started by [[run-server]]."

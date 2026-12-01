@@ -56,3 +56,31 @@ milliseconds. Rows from one run are comparable with each other; they are
 affected by machine load, Jolt runtime configuration, client limits, and JVM
 startup or warmup. Run repeated matrices on an otherwise idle host before
 drawing performance conclusions.
+
+## Slow-request exemplars and CPU stacks
+
+For a diagnostic run of the same bare handler, start the opt-in timing server
+on a spare port:
+
+```sh
+PORT=8087 TIMING_SAMPLE_EVERY=1 TIMING_THRESHOLD_MS=10 \
+  TIMING_LOG=/tmp/jolt-http-timing.edn \
+  PROFILE_FOLDED=/tmp/jolt-http-cpu.folded \
+  jolt -A:bench -m timing-server
+```
+
+In another terminal, use the same HTTP/1.1 client settings as the comparison,
+for example `hey -n 20000 -c 100 http://127.0.0.1:8087/plaintext`. Stop the
+server normally to print recorder counts, including dropped exemplars, and to
+write the optional folded CPU stack file. Each line of `TIMING_LOG` is one EDN
+event written by the dedicated reporter worker; a full fixed-size queue drops
+an event without blocking the request. `TIMING_SAMPLE_EVERY=1` is needed to
+observe every p99 request, but its ordered write barrier has a measurable cost.
+Run a no-timing baseline before interpreting rates.
+
+`PROFILE_FOLDED` is optional. Its stacks are aggregate CPU samples from Jolt's
+profiler, not stacks associated with any exemplar or blocked fiber. `hey -o csv`
+records individual client latencies but does not assign distinct request IDs,
+so its rows cannot be joined to server events under concurrent keep-alive
+traffic. A client sending a unique `X-Request-ID` per request can join against
+an event's `:client-request-id` field.

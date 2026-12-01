@@ -20,6 +20,7 @@
             [jolt.http.date :as date]
             [jolt.http.error :as err]
             [jolt.http.reason :as reason]
+            [jolt.http.timing :as timing]
             [clojure.core.async :as a]
             [teensyp.buffer :as buf]
             [teensyp.server :as tcp]))
@@ -39,6 +40,7 @@
   "Start parsing a new request on a connection. `conn` carries the per-connection
   response buffer and the precomputed constant part of the request map."
   [conn]
+  (when-let [slot (:timing-slot conn)] (vreset! slot nil))
   (transient (assoc (:base-request conn)
                     ::step :start-line
                     ::conn conn
@@ -49,8 +51,13 @@
   "Persist the parser state into the map handed to the Ring handler, dropping
   the parser's own bookkeeping keys."
   [state]
-  (-> (persistent! state)
-      (dissoc ::step ::conn ::header-bytes ::header-count)))
+  (let [conn (::conn state)
+        trace (when-let [slot (:timing-slot conn)] @slot)
+        request (-> (persistent! state)
+                    (dissoc ::step ::conn ::header-bytes ::header-count))]
+    (if trace
+      (with-meta request (assoc (meta request) ::timing/trace trace))
+      request)))
 
 ;; Each clause binds an index and continues only if it is a usable one. Note the
 ;; nil check: Capra used `.indexOf`, which reports "absent" as -1, but these use
@@ -156,6 +163,12 @@
 (def ^:private bare-lf :teensyp.buffer/bare-lf)
 
 (defn- read-start-line [state socket buffer max-buffer-size]
+  (when-let [slot (:timing-slot (::conn state))]
+    ;; Start at the first available request byte, not when an idle keep-alive
+    ;; connection became ready for its next request.
+    (when (and (nil? @slot) (buf/has-remaining? buffer))
+      (vreset! slot (or (timing/maybe-start! (:timing-recorder (::conn state)))
+                        false))))
   (if-some [line (buf/read-line-strict buffer "US-ASCII")]
     (cond
       ;; RFC 9112 2.2 allows a recipient to accept a lone LF here. jolt-http
@@ -675,7 +688,9 @@
   ([request socket handled done buffer read-buffer error-logger handler-returned?]
    (fn respond [response async?]
      (when (compare-and-set! handled false true)
-       (let [[response problems] (sanitize-response response)
+       (let [trace      (-> request meta ::timing/trace)
+             _          (when trace (timing/mark-response! trace))
+             [response problems] (sanitize-response response)
              _          (when (and problems error-logger)
                           (error-logger
                            (ex-info "Invalid HTTP response; refusing to serialize it"
@@ -690,7 +705,9 @@
              lc-headers (normalize-headers headers)
              close?     (connection-close? (:headers request))
              head?      (= :head (:request-method request))
-             finish     #(do (when (or close?
+             finish     #(do (when trace
+                               (timing/queued! trace socket request status))
+                             (when (or close?
                                        (connection-close? lc-headers)
                                        ;; The peer half-closed *and* nothing is
                                        ;; left unparsed, so this connection has
@@ -797,6 +814,8 @@
                                  (:error-logger opts) handler-returned?)
          raise   (ring-raiser request respond opts)]
      (try
+       (when-let [trace (-> request meta ::timing/trace)]
+         (timing/mark-handler! trace))
        (ring-handler request respond raise)
        (finally (vreset! handler-returned? true))))))
 
@@ -933,6 +952,9 @@
       ;; Rebuild the transient: the checks above needed a persistent view.
       (let [request (normalize-content-length request)
             state   (transient request)]
+        (when-let [slot (:timing-slot (::conn request))]
+          (when-let [trace @slot]
+            (timing/mark-parse! trace)))
         (when (expects-continue? request)
           (send-continue! socket))
         (if (empty-request-body? request)
@@ -1192,7 +1214,7 @@
 (defn tcp-handler
   "Create a jolt-tcp (teensyp) handler from a Ring handler."
   [handler {:keys [error-logger response-buffer-size port server-name remote-addr
-                   max-header-bytes max-header-count]
+                   max-header-bytes max-header-count timing-recorder]
             max-buf-size :read-buffer-size
             :as opts}]
   (fn
@@ -1200,7 +1222,7 @@
      (let [{local  :local-address
             remote :remote-address} (tcp/socket-info socket)]
        (init-request
-        {:response-buffer (buf/buffer response-buffer-size)
+        (cond-> {:response-buffer (buf/buffer response-buffer-size)
          :base-request    {:scheme      :http
                            ;; getsockname is authoritative for an ephemeral
                            ;; bind. The configured value remains the fallback
@@ -1211,7 +1233,9 @@
                                             "127.0.0.1")
                            :remote-addr (or remote-addr
                                             (:host remote)
-                                            "127.0.0.1")}})))
+                                            "127.0.0.1")}}
+          timing-recorder (assoc :timing-recorder timing-recorder
+                                 :timing-slot (volatile! nil))))))
     ([state socket buffer]
      ;; Captured once, before stepping: an error step yields a plain map that
      ;; carries no ::conn, and reading it back off a spent transient would fail.
