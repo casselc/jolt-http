@@ -192,17 +192,20 @@
 
 (defn file-writer
   "A writer that pulls successive chunks out of a FileInputStream into the
-  existing teensyp.buffer abstraction."
+  existing teensyp.buffer abstraction. The connection owns the write buffer
+  until queue-write! snapshots it, so the file may read directly into its
+  backing array rather than allocating and copying a temporary chunk."
   [in]
   (fn [write-buf]
     (let [rem (buf/remaining write-buf)]
       (if (zero? rem)
         false
-        (let [tmp (byte-array rem)
-              n   (.read ^java.io.FileInputStream in tmp 0 rem)]
+        (let [pos (buf/position write-buf)
+              n   (.read ^java.io.FileInputStream in
+                         ^bytes (:arr write-buf) (int pos) (int rem))]
           (if (neg? n)
             (do (.close ^java.io.FileInputStream in) true)
-            (do (buf/put-bytes! write-buf tmp 0 n) false)))))))
+            (do (buf/set-position! write-buf (+ pos n)) false)))))))
 
 (defn limit-writer
   "Wrap a writer so it emits at most `len` bytes."

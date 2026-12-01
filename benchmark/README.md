@@ -57,6 +57,23 @@ affected by machine load, Jolt runtime configuration, client limits, and JVM
 startup or warmup. Run repeated matrices on an otherwise idle host before
 drawing performance conclusions.
 
+## Large-file response
+
+To measure the file body path separately from the tiny `/plaintext` response,
+start the file handler with an existing file and check its bytes before load:
+
+```sh
+python3 -c 'from pathlib import Path; Path("/tmp/jolt-file-1m.bin").write_bytes(bytes(range(256)) * 4096)'
+BENCH_FILE=/tmp/jolt-file-1m.bin PORT=8087 jolt -A:bench -m file-server
+```
+
+In another terminal, compare `sha256sum /tmp/jolt-file-1m.bin` with
+`curl -fsS http://127.0.0.1:8087/file | sha256sum`, then run
+`hey -n 1000 -c 10 http://127.0.0.1:8087/file` (and `-c 100`). The handler
+returns the same ordinary Ring `java.io.File` response on every request.
+Compare variants in alternating fresh server processes; this workload moves
+1 GiB per 1,024 requests and is sensitive to page-cache and host load.
+
 ## Slow-request exemplars and CPU stacks
 
 For a diagnostic run of the same bare handler, start the opt-in timing server
