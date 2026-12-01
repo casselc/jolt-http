@@ -62,7 +62,9 @@ jobs:
         run: test "$(jolt --version)" = "jolt v0.8.32"
 
       - name: Install pinned libhegel
-        run: JOLT_PWD="$GITHUB_WORKSPACE" jolt -A:test -m hegel.install
+        run: |
+          JOLT_PWD="$GITHUB_WORKSPACE" jolt -A:test -e \
+            "(require 'hegel.install) (hegel.install/-main) (System/exit 0)"
 
       - name: Run acceptance and property suites
         run: JOLT_PWD="$GITHUB_WORKSPACE" jolt -M:test

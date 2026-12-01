@@ -337,7 +337,8 @@ implementation-test boundaries.
 ## Testing
 
 ```sh
-JOLT_PWD="$PWD" jolt -A:test -m hegel.install
+JOLT_PWD="$PWD" jolt -A:test -e \
+  "(require 'hegel.install) (hegel.install/-main) (System/exit 0)"
 JOLT_PWD="$PWD" jolt -M:test
 ```
 
