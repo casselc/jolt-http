@@ -554,6 +554,25 @@
                      "Content-Length: 0\r\nConnection: close\r\n\r\n")]
         (check "empty body" "echo:" (body-of (request p raw)))))))
 
+(defn- test-fiber-handler-dispatch []
+  (with-server {:handler-dispatch :fiber :pool-size 4 :handler echo-handler}
+    (fn [p]
+      (let [fixed (str "POST /x HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Length: 11\r\nConnection: close\r\n\r\nhello world")
+            chunked (str "POST /x HTTP/1.1\r\nHost: localhost\r\n"
+                         "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                         "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")]
+        (check "fiber handler fixed-length body"
+               "echo:hello world" (body-of (request p fixed)))
+        (check "fiber handler chunked body"
+               "echo:hello world" (body-of (request p chunked))))))
+  (with-server {:handler-dispatch :fiber :pool-size 4 :async? true
+                :handler (fn [_req respond _raise]
+                           (future (respond {:status 200 :headers {} :body "async fiber"})))}
+    (fn [p]
+      (check "fiber handler async response" "async fiber"
+             (body-of (request p (get-request "/")))))))
+
 (defn- test-input-stream-request-body []
   (with-server {:input-stream-body? true
                 :stream-queue-size 1
@@ -1702,6 +1721,7 @@
    ["offset streamable body" test-guarded-offset-streamable-body]
    ["file body"            test-file-body]
    ["request body"         test-request-body]
+   ["fiber handler dispatch" test-fiber-handler-dispatch]
    ["InputStream request body" test-input-stream-request-body]
    ["large request body"   test-large-request-body]
    ["large response body"  test-large-response-body]
