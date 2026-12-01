@@ -366,6 +366,153 @@
                (is (= paths (mapv m/body-str responses))
                    "each response answers its own request, in order")))))))
 
+(deftest memoized-header-blocks-agree-with-the-full-parser
+  (with (assoc opts :test-cases 100 :name "protocol/header-memo-agreement")
+        [shape (g/hmap
+                {:paths (g/vector {:size 4} m/path-gen)
+                 :body  (g/bytes {:max-size 128})})]
+    ;; The first request takes the byte-reader path, the second admits a
+    ;; validated header block, the third arrives in generated fragments, and
+    ;; the fourth is a guaranteed cache hit. Every request has a different
+    ;; target and body, so reusing the fields must not reuse either of those.
+    (g/let [field-lines (m/draw-headers!)]
+      (let [payload (m/->octets (:body shape))
+            bodies  (mapv (fn [salt]
+                            (mapv #(bit-xor (long %) salt) payload))
+                          (range 4))
+            requests (mapv (fn [path body]
+                             (m/render-request
+                              {:method "POST" :target path
+                               :field-lines field-lines :body body
+                               :body-framing [:chunked [(max 1 (count body))]]}))
+                           (:paths shape) bodies)
+            split-head (fn [raw]
+                         (let [end (+ 4 (str/index-of (m/octets->str raw)
+                                                      "\r\n\r\n"))]
+                           [(subvec raw 0 end) (subvec raw end)]))
+            parts (mapv split-head requests)]
+        (g/let [third-head-chunks (g/chunkings (first (nth parts 2)))
+                third-body-chunks (g/chunkings (second (nth parts 2)))]
+          (let [seen (atom [])
+                header-objects (atom [])
+                handler (fn [req]
+                          (let [body-bytes (m/->octets (body/body-bytes (:body req)))]
+                            (swap! header-objects conj (:headers req))
+                            (swap! seen conj
+                                   {:uri (:uri req)
+                                    :query-string (:query-string req)
+                                    :headers (:headers req)
+                                    :body body-bytes})
+                            {:status 200 :headers {} :body "ok"}))]
+            (run-conn
+             handler {:read-buffer-size 512 :request-header-memo? true}
+             (fn [conn]
+               (doseq [i (range 4)]
+                 (let [[head body] (nth parts i)]
+                   (if (= i 2)
+                     (do (feed-chunked! conn third-head-chunks)
+                         (feed-chunked! conn third-body-chunks))
+                     (do (fs/feed-all! conn head)
+                         (fs/feed-all! conn body)))
+                   (await-responses! conn (inc i))))
+               (let [expected-headers (assoc (m/expected-request-headers field-lines)
+                                             "host" "localhost"
+                                             "transfer-encoding" "chunked")
+                     expected (mapv (fn [path body]
+                                      {:uri path :query-string nil
+                                       :headers expected-headers :body body})
+                                    (:paths shape) bodies)
+                     memo (:header-memo (::protocol/conn @(:state conn)))]
+                 (h/fprn :minimal-shape shape :minimal-fields field-lines
+                         :third-head-chunks (mapv count third-head-chunks)
+                         :third-body-chunks (mapv count third-body-chunks))
+                 (is (= expected @seen)
+                     "memo hits and fragmented fallbacks produce the modeled requests")
+                 (is (= 4 (count (:responses (responses-of conn))))
+                     "no request is lost while a miss budget is updated")
+                 (is (vector? @memo) "the validated block remains memoized")
+                 (when (vector? @memo)
+                   (is (identical? (second @memo) (nth @header-objects 3))
+                       "the fourth request exercised the memo hit")))))))))))
+
+(deftest sensitive-header-blocks-are-never-memoized
+  (with (assoc opts :test-cases 60 :name "protocol/header-memo-sensitive")
+        [sensitive (g/hmap
+                    {:name (g/sampled-from
+                            ["Authorization" "Proxy-Authorization" "Cookie"])
+                     :value (g/string
+                             {:min-size 1 :max-size 32
+                              :alphabet (str "abcdefghijklmnopqrstuvwxyz"
+                                             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                             "0123456789-._~+/= ")})})]
+    (let [{:keys [name value]} sensitive
+          raw (m/render-request {:method "GET" :target "/sensitive"
+                                 :field-lines [[name value]]
+                                 :body [] :body-framing :none})
+          seen (atom [])]
+      (run-conn
+       (fn [req]
+         (swap! seen conj (get (:headers req) (str/lower-case name)))
+         {:status 200 :headers {} :body "ok"})
+       {:request-header-memo? true}
+       (fn [conn]
+         (dotimes [i 3]
+           (fs/feed-all! conn raw)
+           (await-responses! conn (inc i)))
+         (let [memo (:header-memo (::protocol/conn @(:state conn)))]
+           (h/fprn :minimal-sensitive sensitive)
+           (is (= (repeat 3 (str/trim value)) @seen))
+           (is (false? @memo)
+               "credentials and cookies are not retained in a connection memo")))))))
+
+(deftest memo-near-misses-still-run-security-validation
+  (with (assoc opts :test-cases 100 :name "protocol/header-memo-security")
+        [attack (g/hmap
+                 {:kind (g/sampled-from
+                         [:duplicate-host :conflicting-framing :bad-name
+                          :control-value :obs-fold :different-content-length
+                          :bad-host :bare-lf])})]
+    (let [warm (m/ascii (str "GET /warm HTTP/1.1\r\n"
+                             "Host: h\r\nX-Fixed: one\r\n\r\n"))
+          invalid (m/ascii
+                   (case (:kind attack)
+                     :duplicate-host
+                     "GET /bad HTTP/1.1\r\nHost: h\r\nHost: other\r\n\r\n"
+                     :conflicting-framing
+                     (str "POST /bad HTTP/1.1\r\nHost: h\r\n"
+                          "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n")
+                     :bad-name
+                     "GET /bad HTTP/1.1\r\nHost: h\r\nBad Name: value\r\n\r\n"
+                     :control-value
+                     "GET /bad HTTP/1.1\r\nHost: h\r\nX-Bad: a\u0000b\r\n\r\n"
+                     :obs-fold
+                     "GET /bad HTTP/1.1\r\nHost: h\r\n folded\r\n\r\n"
+                     :different-content-length
+                     (str "POST /bad HTTP/1.1\r\nHost: h\r\n"
+                          "Content-Length: 1\r\nContent-Length: 2\r\n\r\n")
+                     :bad-host
+                     "GET /bad HTTP/1.1\r\nHost: bad host\r\n\r\n"
+                     :bare-lf
+                     "GET /bad HTTP/1.1\r\nHost: h\n\r\n"))]
+      (g/let [chunks (g/chunkings invalid)]
+        (let [calls (atom 0)]
+          (run-conn
+           (fn [_]
+             (swap! calls inc)
+             {:status 200 :headers {} :body "ok"})
+           {:request-header-memo? true}
+           (fn [conn]
+             (dotimes [i 2]
+               (fs/feed-all! conn warm)
+               (await-responses! conn (inc i)))
+             (feed-chunked! conn chunks)
+             (let [{:keys [responses error]} (await-responses! conn 3)]
+               (h/fprn :minimal-attack attack :chunk-sizes (mapv count chunks))
+               (is (nil? error))
+               (is (= [200 200 400] (mapv :status responses))
+                   "a changed block cannot inherit validation from the memo")
+               (is (= 2 @calls) "the rejected request never reaches Ring")))))))))
+
 ;; --- 5. HEAD is a GET without the body -------------------------------------
 
 (deftest head-matches-get-and-carries-no-body

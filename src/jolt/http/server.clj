@@ -48,6 +48,7 @@
    :read-buffer-size     8192
    :max-header-bytes     65536
    :max-header-count     100
+   :request-header-memo? false
    :response-buffer-size 32768
    :input-stream-body? false
    ;; 4x the response buffer: jolt-tcp rejects a queued write that exceeds the
@@ -91,6 +92,11 @@
     A selected request records parse, handler, response, enqueue and write
     callback milestones. The reporter runs off the request path. No recording
     or timing thread is created when the option is absent.
+  - `:request-header-memo?` - opt into one exact, per-connection memo of a
+    validated request header block (default false). This is intended for
+    clients whose fields stay stable while request targets or bodies change.
+    Credential/cookie blocks, non-ASCII or large blocks, and connections with
+    three complete misses disable the memo and use the ordinary parser.
   - `:write-diagnostics?` - opt into jolt-tcp's ordered, per-response write
     subphase timings for selected `:request-timing` events (default false).
   - `:max-header-bytes` - maximum aggregate request header-section bytes,
