@@ -57,6 +57,21 @@ affected by machine load, Jolt runtime configuration, client limits, and JVM
 startup or warmup. Run repeated matrices on an otherwise idle host before
 drawing performance conclusions.
 
+## HTTP layer in isolation
+
+`micro.clj` repeatedly parses and answers a `hey`-shaped keep-alive
+`/plaintext` request against a socket that discards writes. It includes the
+HTTP parser, handler and serializer, while excluding TCP, the kernel, and
+network scheduling:
+
+```sh
+jolt -A:bench -m micro 100000
+```
+
+It warms up once, then prints five nanoseconds-per-request samples. Compare
+variants in separate processes and report the median. This is useful for
+finding small HTTP-layer changes that loopback throughput noise can hide.
+
 ## Large-file response
 
 To measure the file body path separately from the tiny `/plaintext` response,
