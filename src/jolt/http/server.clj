@@ -69,6 +69,8 @@
   Accepts the following options:
 
   - `:async?` - if true, expect 3-arity async Ring handlers (defaults to false)
+  - `:backlog` - requested kernel listen queue length (jolt-tcp default 1024;
+    the kernel may cap it)
   - `:control-queue-size` - the max number of queued control events (default 32)
   - `:error-handler` - an asynchronous Ring handler function used to handle
     uncaught exceptions (defaults to sending a 500 Internal Server Error)

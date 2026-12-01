@@ -140,7 +140,12 @@
     )\s*(?:;|$)")
 
 (defn content-charset [{:strs [content-type]}]
-  (when content-type
+  ;; The grammar requires a parameter separator. Most fixed responses have a
+  ;; bare media type, so skip the regex entirely in that common case. Preserve
+  ;; the old behavior for non-String values passed directly to this helper.
+  (when (and content-type
+             (or (not (string? content-type))
+                 (not= -1 (.indexOf ^String content-type 59))))
     (when-some [m (re-find re-charset content-type)]
       (or (m 1) (m 2)))))
 

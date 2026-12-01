@@ -1757,7 +1757,9 @@
   (check "charset quoted" "utf-8"
          (body/content-charset {"content-type" "text/html; charset=\"utf-8\""}))
   (check "charset absent" nil
-         (body/content-charset {"content-type" "text/html"})))
+         (body/content-charset {"content-type" "text/html"}))
+  (check "charset without parameter separator is ignored" nil
+         (body/content-charset {"content-type" "text/html charset=utf-8"})))
 
 ;; --- generative layers -----------------------------------------------------
 
