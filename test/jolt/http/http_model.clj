@@ -316,7 +316,7 @@
           body-kind   (g/sampled-from [:none :content-length :chunked])
           body        (if (= :none body-kind)
                         (g/just [])
-                        (g/vector {:max-size 512} (g/octet)))
+                        (g/bytes {:max-size 512}))
           chunk-sizes (if (and (= :chunked body-kind) (seq body))
                         (g/vector {:max-size 6} (g/integer 1 (max 1 (count body))))
                         (g/just []))]
@@ -325,7 +325,7 @@
                     :chunked [:chunked chunk-sizes]
                     body-kind)
           spec    {:method method :target target :field-lines field-lines
-                   :body body :body-framing framing}]
+                   :body (->octets body) :body-framing framing}]
       {:bytes (render-request spec)
        :spec  spec
        :model {:request-method (keyword (str/lower-case method))
@@ -333,4 +333,4 @@
                :query-string   (when has-query? query)
                :protocol       "HTTP/1.1"
                :headers        (expected-request-headers field-lines)
-               :body           body}})))
+               :body           (->octets body)}})))

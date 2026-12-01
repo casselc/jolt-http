@@ -602,6 +602,64 @@
                               (count
                                (get (:headers r) "content-length"))))))))))))))
 
+(deftest reused-response-records-preserve-framing-and-body-bytes
+  (with (assoc opts :test-cases 100 :name "protocol/reused-response-records")
+        [header-record (g/hmap {"Content-Type" (g/sampled-from ["text/plain" "application/octet-stream"])
+                                "X-Trace" (g/string {:max-size 24
+                                                      :alphabet "abcdefghijklmnopqrstuvwxyz0123456789-_.!#$%&'*+^`|~"})})
+         bodies (g/vector {:size 4} (g/bytes {:max-size 96}))]
+    ;; The same immutable header map crosses the cache admission threshold,
+    ;; while each answer has independently generated binary content. A stale
+    ;; cached frame or body write would desynchronize the following answers.
+    (let [calls (atom 0)]
+      (run-conn
+       (fn [_] (let [i (swap! calls inc)]
+                 {:status 200 :headers header-record :body (nth bodies (dec i))}))
+       (fn [conn]
+         (dotimes [i 4]
+           (fs/feed-all! conn (m/ascii (str "GET /" i " HTTP/1.1\r\nHost: h\r\n\r\n")))
+           (await-responses! conn (inc i)))
+         (let [{:keys [responses error trailing]} (responses-of conn)]
+           (h/fprn :header-record header-record :body-sizes (mapv alength bodies))
+           (is (nil? error))
+           (is (empty? trailing))
+           (is (= 4 (count responses)))
+           (is (= 4 (m/status-lines (fs/written conn))))
+           (doseq [i (range (min 4 (count responses)))]
+             (let [r (nth responses i)]
+               (is (= 200 (:status r)))
+               (is (= (m/->octets (nth bodies i)) (:body r)))
+               (is (= (str (alength ^bytes (nth bodies i)))
+                      (m/header r "Content-Length")))
+               (doseq [[k v] header-record]
+                 (is (= v (m/header r k))))))))))))
+
+(deftest repeated-unsafe-response-records-fail-closed
+  (with (assoc opts :test-cases 90 :name "protocol/reused-unsafe-response-records")
+        [record (g/hmap {:prefix (g/string {:max-size 12 :codec :ascii
+                                           :exclude-characters "\r\n\u0000"})
+                         :separator (g/sampled-from ["\r" "\n" "\r\n" "\u0000"])
+                         :suffix (g/sampled-from ["Injected: yes" "HTTP/1.1 200 OK"])
+                         :in-name? (g/boolean)})]
+    (let [{:keys [prefix separator suffix in-name?]} record
+          payload (str prefix separator suffix)
+          headers (if in-name? {payload "v"} {"X-Unsafe" payload})]
+      (run-conn
+       (fn [_] {:status 200 :headers headers :body "secret"})
+       (fn [conn]
+         (dotimes [i 4]
+           (fs/feed-all! conn (m/ascii (str "GET /" i " HTTP/1.1\r\nHost: h\r\n\r\n")))
+           (await-responses! conn (inc i)))
+         (let [{:keys [responses error trailing]} (responses-of conn)
+               wire (fs/written conn)]
+           (h/fprn :record record)
+           (is (nil? error))
+           (is (empty? trailing))
+           (is (= [500 500 500 500] (mapv :status responses)))
+           (is (= 4 (m/status-lines wire)))
+           (is (not (str/includes? (m/octets->str wire) "Injected: yes")))
+           (is (not (str/includes? (m/octets->str wire) "secret")))))))))
+
 ;; --- 8. mutation fuzz: never two answers, never a spin ---------------------
 
 (defn- mutate
@@ -630,6 +688,43 @@
   "Every status jolt.http.error can produce, plus the 500 a handler fault gives.
   A malformed request answered with anything else is unclassified."
   #{400 414 417 431 500 501 505})
+
+(deftest malformed-framing-after-a-binary-request-cannot-resynchronize
+  (with (assoc opts :test-cases 120 :name "protocol/framing-after-binary-request")
+        [record (g/hmap {:body (g/bytes {:max-size 128})
+                         :bad-fields (g/sampled-from
+                                      ["Host: x\r\nHost: y\r\n"
+                                       "Host: bad host\r\n"
+                                       "Host: h\r\nContent-Length: 1\r\nContent-Length: 2\r\n"
+                                       "Host: h\r\nX : y\r\n"
+                                       "Host: h\r\nX: y\r\n injected\r\n"
+                                       "Host: h\r\nX: hi\u0000bye\r\n"])})]
+    ;; A valid binary body is followed by a malformed request and then a valid
+    ;; looking suffix. The suffix must never be parsed as a fresh request after
+    ;; the rejection; that would permit a front-end/back-end framing split.
+    (let [payload (m/->octets (:body record))
+          first-request (m/render-request
+                         {:method "POST" :target "/safe" :body payload
+                          :body-framing :content-length})
+          bad-request (m/ascii (str "GET /bad HTTP/1.1\r\n"
+                                    (:bad-fields record) "\r\n"))
+          suffix (m/ascii "GET /smuggled HTTP/1.1\r\nHost: h\r\n\r\n")
+          stream (vec (concat first-request bad-request suffix))]
+      (g/let [chunks (g/chunkings stream)]
+        (run-conn
+         echo-request-handler {:read-buffer-size 512}
+         (fn [conn]
+           (feed-chunked! conn chunks)
+           (let [{:keys [responses error trailing]} (await-responses! conn 2)]
+             (h/fprn :record record :chunk-sizes (mapv count chunks))
+             (is (nil? error))
+             (is (empty? trailing))
+             (is (= [200 400] (mapv :status responses)))
+             (is (= 2 (m/status-lines (fs/written conn))))
+             (is (fs/closed? conn))
+             (when-some [first-response (first responses)]
+               (when (= 200 (:status first-response))
+                 (is (= payload (:body (read-string (m/body-str first-response))))))))))))))
 
 (deftest a-mutated-request-is-answered-safely-and-terminally
   (with (assoc opts :test-cases 200 :name "protocol/mutation-fuzz")
@@ -772,7 +867,15 @@
     {:head? false :status 200 :body path}))
 
 (deftest connection-stateful-model
-  (with (assoc opts :test-cases 120 :name "protocol/stateful")
+  (with (assoc opts :test-cases 120 :name "protocol/stateful"
+               :stateful-step-count 30
+               :stateful-coverage
+               {:rules {:send-request {:min-applied 1}
+                        :send-head {:min-applied 1}
+                        :send-partial {:min-applied 1}
+                        :finish-partial {:min-applied 1}
+                        :half-close {:min-applied 1}
+                        :drain-one {:min-applied 1}}})
         []
     ;; The properties above each drive one message stream. A real connection is
     ;; a *sequence*: requests arrive interleaved with partial writes, HEADs, and
