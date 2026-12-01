@@ -266,6 +266,7 @@
                   {:status 200 :headers {"Content-Type" "text/plain"}
                    :body "ok"})
         srv (http/run-server handler :port 0 :reuse-address? true
+                             :write-diagnostics? true
                              :request-timing {:threshold-ms 0
                                               :sample-every 1
                                               :queue-size 2
@@ -287,6 +288,12 @@
                (:client-request-id event))
         (check "timed response status" 200 (:status event))
         (check "timed write callback" :written (:write-outcome event))
+        (let [write (:write-diagnostics event)]
+          (check "timed TCP write status" :written (:status write))
+          (check "timed TCP write count" 1 (:write-count write))
+          (check-pred "timed TCP wrote response bytes" pos? (:bytes write))
+          (check-pred "timed native write duration nonnegative" #(<= 0 %)
+                      (:native-write-ns write)))
         (check-pred "timed request total positive" pos? (:total-ns event))
         (check-pred "timed phases complete and nonnegative"
                     #(and (every? some? (vals %))
@@ -299,6 +306,17 @@
       (finally
         (http/stop-server srv)
         (check "timing worker stopped" true (.isTerminated (:worker recorder))))))
+  (let [event (promise)
+        srv (http/run-server (fn [_] {:status 200 :headers {} :body "ok"})
+                             :port 0 :reuse-address? true
+                             :request-timing {:threshold-ms 0 :sample-every 1
+                                              :reporter #(deliver event %)})]
+    (try
+      (check "timing fallback response" 200
+             (status-of (request (:port srv) (get-request "/fallback"))))
+      (check "timing fallback without TCP diagnostics" nil
+             (:write-diagnostics (deref event 2000 nil)))
+      (finally (http/stop-server srv))))
   (let [recorder (timing/start! {:sample-every 2 :threshold-ms 1000000000
                                  :queue-size 1 :reporter (fn [_] nil)})]
     (try

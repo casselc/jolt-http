@@ -689,7 +689,7 @@
    (fn respond [response async?]
      (when (compare-and-set! handled false true)
        (let [trace      (-> request meta ::timing/trace)
-             _          (when trace (timing/mark-response! trace))
+             _          (when trace (timing/mark-response! trace socket))
              [response problems] (sanitize-response response)
              _          (when (and problems error-logger)
                           (error-logger

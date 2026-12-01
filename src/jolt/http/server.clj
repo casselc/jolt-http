@@ -89,6 +89,8 @@
     A selected request records parse, handler, response, enqueue and write
     callback milestones. The reporter runs off the request path. No recording
     or timing thread is created when the option is absent.
+  - `:write-diagnostics?` - opt into jolt-tcp's ordered, per-response write
+    subphase timings for selected `:request-timing` events (default false).
   - `:max-header-bytes` - maximum aggregate request header-section bytes,
     including CRLF delimiters (defaults to 64K)
   - `:max-header-count` - maximum request header field count (defaults to 100)

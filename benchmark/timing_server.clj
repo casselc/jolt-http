@@ -17,6 +17,7 @@
         out (io/writer path)
         server (http/run-server
                 bench/app :port (int port) :reuse-address? true
+                :write-diagnostics? (= "1" (System/getenv "TCP_WRITE_DIAGNOSTICS"))
                 :request-timing
                 {:threshold-ms (env-long "TIMING_THRESHOLD_MS" 10)
                  :sample-every (env-long "TIMING_SAMPLE_EVERY" 100)

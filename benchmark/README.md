@@ -64,6 +64,7 @@ on a spare port:
 
 ```sh
 PORT=8087 TIMING_SAMPLE_EVERY=1 TIMING_THRESHOLD_MS=10 \
+  TCP_WRITE_DIAGNOSTICS=1 \
   TIMING_LOG=/tmp/jolt-http-timing.edn \
   PROFILE_FOLDED=/tmp/jolt-http-cpu.folded \
   jolt -A:bench -m timing-server
@@ -75,8 +76,15 @@ server normally to print recorder counts, including dropped exemplars, and to
 write the optional folded CPU stack file. Each line of `TIMING_LOG` is one EDN
 event written by the dedicated reporter worker; a full fixed-size queue drops
 an event without blocking the request. `TIMING_SAMPLE_EVERY=1` is needed to
-observe every p99 request, but its ordered write barrier has a measurable cost.
+observe every p99 request, but its ordered write markers have a measurable cost.
 Run a no-timing baseline before interpreting rates.
+
+`TCP_WRITE_DIAGNOSTICS=1` enables jolt-tcp's opt-in per-response write timing.
+An exemplar then carries `:write-diagnostics` with queue wait, native write,
+and callback scheduling durations. When omitted, the older zero-byte barrier
+still records the aggregate write-callback interval. A marker can be unavailable
+if another response segment overlaps on the same socket; that exemplar falls
+back to the barrier.
 
 `PROFILE_FOLDED` is optional. Its stacks are aggregate CPU samples from Jolt's
 profiler, not stacks associated with any exemplar or blocked fiber. `hey -o csv`
