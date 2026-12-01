@@ -567,7 +567,7 @@
                  (fn [entries] (into [entry] (take 7 entries))))
           entry))))
 
-(def ^:private re-close-connection #"(?i)(^| *,)close( *,|$)")
+(def ^:private re-close-connection #"(?i)(?:^|,)[ \t]*close[ \t]*(?:,|$)")
 
 (defn- connection-close? [{:strs [connection]}]
   (boolean (when connection (re-find re-close-connection connection))))
@@ -818,8 +818,8 @@
              head?      (= :head (:request-method request))
              finish     #(do (when trace
                                (timing/queued! trace socket request status))
-                             (when (or close?
-                                       (connection-close? lc-headers)
+                             (if (or close?
+                                     (connection-close? lc-headers)
                                        ;; The peer half-closed *and* nothing is
                                        ;; left unparsed, so this connection has
                                        ;; nothing more to answer: release it.
@@ -856,11 +856,12 @@
                                        ;; bytes are buffered; without that the
                                        ;; connection was never re-entered and
                                        ;; the half-close hung.
-                                       (and read-buffer
-                                            (not (buf/has-remaining? read-buffer))
-                                            (tcp/peer-eof-notified? socket)))
-                               (tcp/close socket))
-                             (vreset! done true)
+                                     (and read-buffer
+                                          (not (buf/has-remaining? read-buffer))
+                                          (tcp/peer-eof-notified? socket)))
+                               (do (tcp/close socket)
+                                   (vreset! done :close))
+                               (vreset! done true))
                              ;; A small synchronous response completes inside
                              ;; the parser's current read invocation. That
                              ;; invocation immediately loops through
@@ -1277,14 +1278,18 @@
   "Between requests: only start parsing the next one once the previous response
   has been fully written (keep-alive / pipelining)."
   [{::keys [done conn]} socket buffer]
-  (if @done
+  (case @done
+    ;; A queued TCP close takes effect after the read handler returns. Stop
+    ;; inside this invocation too, before it dispatches any pipelined suffix.
+    :close {::step :done, ::conn conn}
+    true
     (if (and (tcp/peer-eof-notified? socket) (not (buf/has-remaining? buffer)))
       ;; Nothing more can arrive and nothing is left unparsed; the response is
       ;; out, so release the socket rather than holding it open waiting for a
       ;; request that cannot come. Requests already buffered still get parsed:
       ;; closing on peer-closed? alone dropped every pipelined request after the
       ;; first.
-      (do (tcp/close socket) {::step :done})
+      (do (tcp/close socket) {::step :done, ::conn conn})
       (init-request conn))
     (do
       ;; The fiber transport must park before it reads the next network byte:
