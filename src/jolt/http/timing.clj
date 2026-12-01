@@ -10,7 +10,7 @@
 (defrecord Recorder [queue worker running? sample-every threshold-ns reporter
                      seen selected offered reported dropped next-id])
 (defrecord Trace [recorder id started-ns parse-ns handler-ns response-ns queued-ns
-                  queued?])
+                  queued? write-marker])
 
 (defn- positive-int [label n]
   (when-not (and (integer? n) (<= 1 n 2147483647))
@@ -77,7 +77,7 @@
       (.incrementAndGet ^AtomicLong (:selected rec))
       (->Trace rec (.incrementAndGet ^AtomicLong (:next-id rec))
                (System/nanoTime) (volatile! 0) (volatile! 0)
-               (volatile! 0) (volatile! 0) (atom false)))))
+               (volatile! 0) (volatile! 0) (atom false) (volatile! nil)))))
 
 (defn mark-parse! [trace]
   (vreset! (:parse-ns trace) (System/nanoTime)))
@@ -85,14 +85,20 @@
 (defn mark-handler! [trace]
   (vreset! (:handler-ns trace) (System/nanoTime)))
 
-(defn mark-response! [trace]
-  (vreset! (:response-ns trace) (System/nanoTime)))
+(defn mark-response! [trace socket]
+  (vreset! (:response-ns trace) (System/nanoTime))
+  ;; The marker is ordered before response serialization enqueues its first
+  ;; buffer. TCP returns nil when diagnostics are disabled or another segment
+  ;; owns the socket. Diagnostics must never turn a valid response into a 500.
+  (vreset! (:write-marker trace)
+           (try (tcp/begin-write-diagnostic! socket)
+                (catch :default _ nil))))
 
 (defn- duration [end start]
   (when (and (pos? (long end)) (pos? (long start)) (>= end start))
     (- end start)))
 
-(defn- complete! [trace method uri client-request-id status outcome]
+(defn- complete! [trace method uri client-request-id status outcome diagnostic]
   (let [rec (:recorder trace)
         now (System/nanoTime)
         total (- now (:started-ns trace))]
@@ -105,6 +111,7 @@
                    :method method :uri uri :status status
                    :client-request-id client-request-id
                    :write-outcome outcome
+                   :write-diagnostics diagnostic
                    :total-ns total
                    :phases-ns {:parse (duration parse (:started-ns trace))
                                :dispatch (duration handler parse)
@@ -116,9 +123,10 @@
           (.incrementAndGet ^AtomicLong (:dropped rec)))))))
 
 (defn queued!
-  "Queue a zero-byte ordered barrier after the response's final buffer. Its
-  callback records when TCP has written the preceding buffers; callback-pool
-  scheduling time is included. This diagnostic never delays the Ring response."
+  "End the sampled TCP write segment after the final response buffer. With TCP
+  diagnostics disabled or unavailable, queue a zero-byte ordered barrier as a
+  fallback. Both callbacks include scheduling time and never delay the Ring
+  response."
   [trace socket request status]
   (when (compare-and-set! (:queued? trace) false true)
     (vreset! (:queued-ns trace) (System/nanoTime))
@@ -126,9 +134,16 @@
           uri (:uri request)
           client-request-id (get-in request [:headers "x-request-id"])]
       (try
-        (tcp/write socket (buf/wrap (byte-array 0))
-                   #(complete! trace method uri client-request-id status :written))
+        (if-let [marker @(:write-marker trace)]
+          (tcp/end-write-diagnostic!
+           socket marker
+           (fn [result]
+             (complete! trace method uri client-request-id status
+                        (:status result) result)))
+          (tcp/write socket (buf/wrap (byte-array 0))
+                     #(complete! trace method uri client-request-id status
+                                 :written nil)))
         (catch :default _
           (complete! trace method uri client-request-id status
-                     :barrier-rejected)))))
+                     :barrier-rejected nil)))))
   nil)

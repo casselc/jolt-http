@@ -188,6 +188,7 @@ To collect sampled slow-request exemplars while investigating tail latency:
 ```clojure
 (http/run-server handler
   :port 3000
+  :write-diagnostics? true
   :request-timing {:threshold-ms 10
                    :sample-every 100
                    :queue-size 256
@@ -206,15 +207,24 @@ not prove that the peer received the bytes. A failed write or closed socket may
 leave an exemplar unfinished. Malformed requests rejected before Ring dispatch
 are outside this recorder's scope.
 
+With `:write-diagnostics? true`, `:write-diagnostics` in each exemplar splits
+the final interval into ordered-marker waits, write count and bytes, queued
+write wait, native `Socket` write duration, and callback scheduling. The TCP
+markers bracket only this response's writes; if a segment is already active on
+the socket, or TCP diagnostics are disabled, `:write-diagnostics` is nil and
+the recorder uses its older zero-byte write barrier. These are server-side
+durations, not client receipt times.
+
 The recorder samples every Nth request (`:sample-every`, default 100), reports
 only samples at or above `:threshold-ms` (default 10), and sends events to one
 daemon reporter through a fixed `:queue-size` (default 256). Full queues drop
 events without blocking requests; `jolt.http.timing/stats` on the returned
 server's `:timing-recorder` reports `:seen`, `:selected`, `:offered`,
 `:reported`, and `:dropped`. Use `:sample-every 1` to observe *every* request
-that crosses the threshold, including a p99 exemplar; this adds one ordered
-zero-byte TCP write barrier per response and should be measured on the target
-workload. The recorder and its worker stop with `http/stop-server`.
+that crosses the threshold, including a p99 exemplar; this adds ordered TCP
+markers (or one zero-byte write barrier when TCP diagnostics are off) per
+response and should be measured on the target workload. The recorder and its
+worker stop with `http/stop-server`.
 
 Apache `hey -o csv` supplies individual client latency rows, but hey does not
 send a unique ID for each request (`-H` repeats one static value). Under
